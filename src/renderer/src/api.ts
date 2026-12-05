@@ -131,6 +131,10 @@ export const api = {
     })
   },
 
+  shutdownApp(): Promise<{ ok: boolean }> {
+    return request('/api/system/shutdown', { method: 'POST' })
+  },
+
   setTemporaryInternet(minutes: number): Promise<{ settings: AppSettings }> {
     return request('/api/internet/temporary-allow', {
       method: 'POST',

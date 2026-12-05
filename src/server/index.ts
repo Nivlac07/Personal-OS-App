@@ -260,6 +260,7 @@ const MIME_TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf'
@@ -552,6 +553,15 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       storagePaths: result.storagePaths,
       t3Restarted: result.t3BaseDirChanged
     })
+    return
+  }
+
+  // Graceful app shutdown (for windowless native app mode)
+  if (method === 'POST' && pathname === '/api/system/shutdown') {
+    sendJson(res, 200, { ok: true })
+    setTimeout(() => {
+      process.emit('SIGTERM', 'SIGTERM')
+    }, 150)
     return
   }
 

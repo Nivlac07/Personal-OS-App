@@ -94,13 +94,41 @@ execFileSync(
   { cwd: rootDir, stdio: 'inherit' }
 )
 
+// Copy KI-Hub app icons & write PWA manifest so native app windows show our custom icon
+const assetsDir = path.join(rootDir, 'assets')
+for (const iconFile of ['icon.svg', 'icon.png', 'icon-256.png', 'icon.ico']) {
+  const src = path.join(assetsDir, iconFile)
+  if (fs.existsSync(src)) {
+    fs.copyFileSync(src, path.join(outDir, iconFile))
+  }
+}
+
+const manifest = {
+  name: 'KI-Hub',
+  short_name: 'KI-Hub',
+  description: 'Persönliches KI-OS mit 1:1 T3 Code, Anki, ToDos & Sprachsteuerung',
+  start_url: '/',
+  display: 'standalone',
+  background_color: '#161b22',
+  theme_color: '#161b22',
+  icons: [
+    { src: '/icon-256.png', sizes: '256x256', type: 'image/png' },
+    { src: '/icon.png', sizes: '512x512', type: 'image/png' }
+  ]
+}
+fs.writeFileSync(path.join(outDir, 'manifest.webmanifest'), JSON.stringify(manifest, null, 2), 'utf-8')
+
 const html = `<!doctype html>
 <html lang="de" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#161b22" />
     <meta name="lernapp-token" content="__LERNAPP_TOKEN__" />
-    <title>Lernapp</title>
+    <title>KI-Hub</title>
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="icon" type="image/png" href="/icon-256.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="stylesheet" href="/katex/katex.min.css" />
     <link rel="stylesheet" href="/app.css" />
   </head>

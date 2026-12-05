@@ -971,6 +971,17 @@ export const App: React.FC = () => {
         onTriggerVoiceCommand={handleTriggerVoiceCommand}
         onToggleWakeword={handleToggleWakeword}
         onReadOrStopSpeech={handleReadOrStopSpeech}
+        onShutdownApp={async () => {
+          if (!window.confirm('KI-Hub komplett beenden? (Stoppt Hintergrund-Server, T3 Code & Ollama)')) {
+            return
+          }
+          try {
+            await api.shutdownApp()
+          } catch {
+            // ignore disconnect
+          }
+          window.close()
+        }}
       />
 
       {/* Space Sidebar (hidden on Hub overview so Hub has full clean canvas) */}

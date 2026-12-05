@@ -11,6 +11,7 @@ import {
   Mic,
   MicOff,
   Plus,
+  Power,
   Rocket,
   Sparkles,
   Volume2,
@@ -57,6 +58,7 @@ interface Props {
   onTriggerVoiceCommand: () => void
   onToggleWakeword: () => void
   onReadOrStopSpeech: () => void
+  onShutdownApp?: () => void
 }
 
 export const SpaceRail: React.FC<Props> = ({
@@ -74,7 +76,8 @@ export const SpaceRail: React.FC<Props> = ({
   onAddSpace,
   onTriggerVoiceCommand,
   onToggleWakeword,
-  onReadOrStopSpeech
+  onReadOrStopSpeech,
+  onShutdownApp
 }) => {
   return (
     <nav
@@ -219,6 +222,17 @@ export const SpaceRail: React.FC<Props> = ({
         >
           {ttsEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
         </button>
+
+        {onShutdownApp && (
+          <button
+            type="button"
+            onClick={onShutdownApp}
+            title="KI-Hub komplett beenden (stoppt Hintergrund-Server, T3 Code & Ollama)"
+            className="flex h-8 w-8 items-center justify-center rounded-xl text-slate-600 hover:bg-rose-500/15 hover:text-rose-300 transition-colors"
+          >
+            <Power className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
     </nav>
   )
