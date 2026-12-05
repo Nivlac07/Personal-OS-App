@@ -22,10 +22,23 @@ import {
   clearAppLaunchLogs,
   getAppLaunchLogs,
   isDangerousExecutable,
+  launchFileInWhitelistedApp,
   launchWhitelistedApp,
   pickExecutableNative
 } from '../main/appLauncher.ts'
-import { processSmartVoiceCommand } from '../main/voiceBrain.ts'
+import { fetchCalendarEvents, invalidateCalendarCache } from '../main/calendar.ts'
+import {
+  buildDailyBriefing,
+  searchContentInSandbox,
+  triggerWhitelistedWebhook
+} from '../main/localSearch.ts'
+import {
+  clearAssistantHistory,
+  executePersonalRoutine,
+  extractAnkiCardsFromText,
+  getAssistantHistory,
+  processSmartVoiceCommand
+} from '../main/voiceBrain.ts'
 import {
   applyCardReview,
   checkAnkiConnectStatus,
@@ -150,6 +163,9 @@ function buildSnapshot(): WorkspaceSnapshot {
   const lists = store.getLists()
   const reminders = store.getReminders()
   const dueReminders = store.getDueReminders()
+  const routines = store.getRoutines()
+  const inbox = store.getInbox()
+  const assistantHistory = getAssistantHistory()
   const effectiveAllowedRoots = getEffectiveAllowedRoots(settings.sandbox, spaces, modules)
   const cards = store.getCards()
   const reviewLogs = store.getReviewLogs()
@@ -167,6 +183,9 @@ function buildSnapshot(): WorkspaceSnapshot {
     lists,
     reminders,
     dueReminders,
+    routines,
+    inbox,
+    assistantHistory,
     effectiveAllowedRoots,
     threads: cachedThreads,
     cards,
@@ -337,9 +356,59 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     internetGuard.updatePolicy(updated.internetPolicy)
     t3Manager.updateSettings(updated)
     ollamaProxy.updateIdleMinutes(updated.ollamaIdleStopMinutes ?? 3)
+    invalidateCalendarCache()
+    if (updated.voice.gamingMode) {
+      await ollamaProxy.stopOllama(true).catch(() => {})
+    }
     syncSandbox(false)
     broadcastSse('workspace_changed', { reason: 'settings_updated' })
     sendJson(res, 200, { settings: updated })
+    return
+  }
+
+  // 1-Click Gaming / Cloud-Voice Mode toggle (frees GPU/VRAM & routes voice to Cloud)
+  if (method === 'POST' && pathname === '/api/voice/gaming-mode') {
+    const body = await readJsonBody<{ enabled?: boolean }>(req)
+    const enabled = Boolean(body.enabled)
+    const updated = store.updateSettings({
+      voice: {
+        ...store.getSettings().voice,
+        gamingMode: enabled
+      }
+    })
+    if (enabled) {
+      await ollamaProxy.stopOllama(true).catch(() => {})
+    }
+    broadcastSse('workspace_changed', { reason: 'gaming_mode_changed', enabled })
+    sendJson(res, 200, { settings: updated, ollamaStatus: ollamaProxy.getStatus() })
+    return
+  }
+
+  // OS-wide Voice Trigger endpoint (for Windows shortcut / macOS Shortcut / StreamDeck)
+  if ((method === 'POST' || method === 'GET') && pathname === '/api/voice/trigger') {
+    broadcastSse('voice_trigger', { triggeredAt: new Date().toISOString() })
+    sendJson(res, 200, { ok: true })
+    return
+  }
+
+  // Direct sandbox file open in whitelisted app (used by Assistant History & Content Search)
+  if (method === 'POST' && pathname === '/api/apps/open-file') {
+    const body = await readJsonBody<{ filePath?: string; appName?: string }>(req)
+    if (!body.filePath?.trim()) {
+      sendJson(res, 400, { error: 'Dateipfad fehlt.' })
+      return
+    }
+    const resLaunch = launchFileInWhitelistedApp(
+      store.getSettings().appLauncher,
+      store.getSettings().sandbox,
+      getAllowedRootsNow(),
+      {
+        fileQuery: body.filePath.trim(),
+        appQuery: body.appName || null
+      }
+    )
+    broadcastSse('workspace_changed', { reason: 'file_opened_in_app' })
+    sendJson(res, resLaunch.ok ? 200 : 403, resLaunch)
     return
   }
 
@@ -1021,12 +1090,196 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       },
       onInternetPolicyChange: () => {
         internetGuard.updatePolicy(store.getSettings().internetPolicy)
+      },
+      onStopOllama: async () => {
+        await ollamaProxy.stopOllama(true)
       }
     })
-    if (result.mutatedState) {
-      broadcastSse('workspace_changed', { reason: 'assistant_action' })
-    }
+    broadcastSse('workspace_changed', { reason: 'assistant_action' })
     sendJson(res, 200, result)
+    return
+  }
+
+  if (method === 'POST' && pathname === '/api/assistant/clear-history') {
+    clearAssistantHistory()
+    broadcastSse('workspace_changed', { reason: 'assistant_history_cleared' })
+    sendJson(res, 200, { ok: true })
+    return
+  }
+
+  // Daily Briefing & Calendar (Nextcloud / Google iCal feeds)
+  if (method === 'GET' && pathname === '/api/calendar/events') {
+    const force = url.searchParams.get('refresh') === '1'
+    const days = Math.min(30, Math.max(1, Number(url.searchParams.get('days') || 7)))
+    const events = await fetchCalendarEvents(store.getSettings().personalOs.calendarFeeds, days, force)
+    sendJson(res, 200, { events })
+    return
+  }
+
+  if (method === 'GET' && pathname === '/api/briefing') {
+    const force = url.searchParams.get('refresh') === '1'
+    const events = await fetchCalendarEvents(store.getSettings().personalOs.calendarFeeds, 2, force)
+    const briefing = buildDailyBriefing(store, events)
+    sendJson(res, 200, briefing)
+    return
+  }
+
+  // Local Sandbox Full-Text Content Search
+  if (method === 'POST' && pathname === '/api/search/content') {
+    const body = await readJsonBody<{ query?: string; maxHits?: number }>(req)
+    const query = (body.query || '').trim()
+    if (!query) {
+      sendJson(res, 200, { hits: [] })
+      return
+    }
+    const hits = searchContentInSandbox(
+      query,
+      getAllowedRootsNow(),
+      store.getSettings().sandbox,
+      getAllowedRootsNow(),
+      Math.min(30, Math.max(1, Number(body.maxHits || 15)))
+    )
+    sendJson(res, 200, { hits })
+    return
+  }
+
+  // Personal Routines CRUD & Run
+  if (method === 'POST' && pathname === '/api/routines') {
+    const body = await readJsonBody<{
+      name?: string
+      description?: string
+      icon?: 'sparkles' | 'book' | 'gamepad' | 'moon' | 'rocket' | 'coffee'
+      color?: string
+      voiceTriggers?: string[]
+      steps?: Array<Record<string, unknown>>
+    }>(req)
+    if (!body.name?.trim()) {
+      sendJson(res, 400, { error: 'Routinen-Name fehlt.' })
+      return
+    }
+    const routine = store.createRoutine({
+      name: body.name,
+      description: body.description,
+      icon: body.icon,
+      color: body.color,
+      voiceTriggers: body.voiceTriggers,
+      steps: (body.steps || []) as unknown as import('../shared/types.ts').RoutineStep[]
+    })
+    broadcastSse('workspace_changed', { reason: 'routine_created' })
+    sendJson(res, 201, { routine })
+    return
+  }
+
+  const routineRunMatch = pathname.match(/^\/api\/routines\/([^/]+)\/run$/)
+  if (method === 'POST' && routineRunMatch) {
+    const id = decodeURIComponent(routineRunMatch[1])
+    const routine = store.getRoutineById(id)
+    if (!routine) {
+      sendJson(res, 404, { error: 'Routine nicht gefunden.' })
+      return
+    }
+    const execRes = await executePersonalRoutine({
+      routine,
+      store,
+      onInternetPolicyChange: () => {
+        internetGuard.updatePolicy(store.getSettings().internetPolicy)
+      },
+      onStopOllama: async () => {
+        await ollamaProxy.stopOllama(true)
+      }
+    })
+    broadcastSse('workspace_changed', { reason: 'routine_executed', routineId: id })
+    sendJson(res, 200, { ok: true, ...execRes })
+    return
+  }
+
+  const routineMatch = pathname.match(/^\/api\/routines\/([^/]+)$/)
+  if (routineMatch) {
+    const id = decodeURIComponent(routineMatch[1])
+    if (method === 'PATCH') {
+      const body = await readJsonBody<Record<string, unknown>>(req)
+      const updated = store.updateRoutine(id, body)
+      if (!updated) {
+        sendJson(res, 404, { error: 'Routine nicht gefunden.' })
+        return
+      }
+      broadcastSse('workspace_changed', { reason: 'routine_updated' })
+      sendJson(res, 200, { routine: updated })
+      return
+    }
+    if (method === 'DELETE') {
+      const ok = store.deleteRoutine(id)
+      broadcastSse('workspace_changed', { reason: 'routine_deleted' })
+      sendJson(res, ok ? 200 : 404, { ok })
+      return
+    }
+  }
+
+  // Quick-Capture Inbox CRUD
+  if (method === 'POST' && pathname === '/api/inbox') {
+    const body = await readJsonBody<{
+      text?: string
+      category?: 'idea' | 'note' | 'todo' | 'reference'
+      spaceId?: string | null
+      moduleId?: string | null
+    }>(req)
+    if (!body.text?.trim()) {
+      sendJson(res, 400, { error: 'Text fehlt.' })
+      return
+    }
+    const note = store.createInboxNote({
+      text: body.text,
+      category: body.category || 'note',
+      spaceId: body.spaceId ?? null,
+      moduleId: body.moduleId ?? null
+    })
+    broadcastSse('workspace_changed', { reason: 'inbox_created' })
+    sendJson(res, 201, { note })
+    return
+  }
+
+  const inboxMatch = pathname.match(/^\/api\/inbox\/([^/]+)$/)
+  if (inboxMatch) {
+    const id = decodeURIComponent(inboxMatch[1])
+    if (method === 'PATCH') {
+      const body = await readJsonBody<Record<string, unknown>>(req)
+      const updated = store.updateInboxNote(id, body)
+      if (!updated) {
+        sendJson(res, 404, { error: 'Inbox-Eintrag nicht gefunden.' })
+        return
+      }
+      broadcastSse('workspace_changed', { reason: 'inbox_updated' })
+      sendJson(res, 200, { note: updated })
+      return
+    }
+    if (method === 'DELETE') {
+      const ok = store.deleteInboxNote(id)
+      broadcastSse('workspace_changed', { reason: 'inbox_deleted' })
+      sendJson(res, ok ? 200 : 404, { ok })
+      return
+    }
+  }
+
+  // 1-Click Anki Card Extraction from Chat Text
+  if (method === 'POST' && pathname === '/api/anki/extract-from-text') {
+    const body = await readJsonBody<{ text?: string }>(req)
+    if (!body.text?.trim()) {
+      sendJson(res, 400, { error: 'Kein Text zum Extrahieren vorhanden.' })
+      return
+    }
+    const cards = await extractAnkiCardsFromText(body.text, store)
+    sendJson(res, 200, { cards })
+    return
+  }
+
+  // Homeserver / Home Assistant Whitelisted Webhook Trigger
+  if (method === 'POST' && pathname === '/api/webhooks/trigger') {
+    const body = await readJsonBody<{ idOrName?: string }>(req)
+    const resHook = await triggerWhitelistedWebhook(
+      store.getSettings().personalOs.webhooks,
+      body.idOrName || ''
+    )
+    sendJson(res, resHook.ok ? 200 : 400, resHook)
     return
   }
 

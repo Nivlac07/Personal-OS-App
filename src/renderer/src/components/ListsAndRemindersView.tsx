@@ -7,16 +7,20 @@ import {
   Circle,
   Clock,
   Globe,
+  Inbox,
   ListTodo,
   Pause,
   Play,
   Plus,
   Sparkles,
-  Trash2
+  Trash2,
+  Zap
 } from 'lucide-react'
 import type {
   CustomList,
+  InboxNote,
   LearningModule,
+  PersonalRoutine,
   Reminder,
   ReminderRecurrence,
   StudyTask,
@@ -26,7 +30,7 @@ import type {
 import { api } from '../api'
 import { DictateButton } from './DictateButton'
 
-export type ListsViewTab = 'todos' | 'lists' | 'reminders'
+export type ListsViewTab = 'todos' | 'lists' | 'reminders' | 'inbox' | 'routines'
 
 interface Props {
   spaces: WorkspaceSpace[]
@@ -35,11 +39,14 @@ interface Props {
   lists: CustomList[]
   reminders: Reminder[]
   dueReminders: Reminder[]
+  inbox: InboxNote[]
+  routines: PersonalRoutine[]
   activeSpaceId: string | null
   voiceSettings: VoiceSettings
   initialTab?: ListsViewTab
   initialListId?: string | null
   onLocalWhisperTranscribe?: (onDone: (text: string) => void) => Promise<void>
+  onRunRoutine?: (routineId: string) => Promise<void>
   onRefresh: () => void
   onSelectModuleChat: (moduleId: string) => void
 }
@@ -71,16 +78,28 @@ export const ListsAndRemindersView: React.FC<Props> = ({
   lists,
   reminders,
   dueReminders,
+  inbox,
+  routines,
   activeSpaceId,
   voiceSettings,
   initialTab = 'todos',
   initialListId = null,
   onLocalWhisperTranscribe,
+  onRunRoutine,
   onRefresh,
   onSelectModuleChat
 }) => {
   const [tab, setTab] = useState<ListsViewTab>(initialTab)
   const [selectedListId, setSelectedListId] = useState<string | null>(initialListId || lists[0]?.id || null)
+
+  // Inbox & Routine quick-add states
+  const [inboxInput, setInboxInput] = useState('')
+  const [inboxCat, setInboxCat] = useState<InboxNote['category']>('idea')
+  const [newRoutineName, setNewRoutineName] = useState('')
+  const [newRoutineTrigger, setNewRoutineTrigger] = useState('')
+  const [newRoutineTimerMins, setNewRoutineTimerMins] = useState('30')
+  const [newRoutineInternet, setNewRoutineInternet] = useState<'none' | 'block' | 'allow'>('none')
+  const [newRoutineGaming, setNewRoutineGaming] = useState<'none' | 'on' | 'off'>('none')
 
   // ToDo state
   const [todoFilter, setTodoFilter] = useState<'all' | 'global' | 'space' | 'modules'>('all')
@@ -260,6 +279,29 @@ export const ListsAndRemindersView: React.FC<Props> = ({
                 {dueReminders.length}
               </span>
             )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('inbox')}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
+              tab === 'inbox' ? 'bg-sky-600 text-white' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Inbox className="h-3.5 w-3.5" />
+            Inbox
+            <span className="rounded-full bg-black/25 px-1.5 py-0.5 text-[10px]">
+              {inbox.filter((n) => !n.processed).length}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('routines')}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
+              tab === 'routines' ? 'bg-sky-600 text-white' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Zap className="h-3.5 w-3.5" />
+            Routinen
           </button>
         </div>
       </div>
@@ -918,6 +960,241 @@ export const ListsAndRemindersView: React.FC<Props> = ({
               })
             )}
           </div>
+        </div>
+      )}
+
+      {/* TAB 4: QUICK-CAPTURE INBOX */}
+      {tab === 'inbox' && (
+        <div className="space-y-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault()
+              if (!inboxInput.trim()) return
+              await api.createInboxNote({ text: inboxInput.trim(), category: inboxCat })
+              setInboxInput('')
+              onRefresh()
+            }}
+            className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-4 flex flex-wrap items-center gap-2"
+          >
+            <select
+              value={inboxCat}
+              onChange={(e) => setInboxCat(e.target.value as InboxNote['category'])}
+              className="rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 text-xs text-white focus:outline-none"
+            >
+              <option value="idea">Idee</option>
+              <option value="note">Notiz</option>
+              <option value="todo">Aufgabe</option>
+              <option value="reference">Referenz</option>
+            </select>
+            <input
+              type="text"
+              value={inboxInput}
+              onChange={(e) => setInboxInput(e.target.value)}
+              placeholder="Gedanke, Idee oder Merker festhalten (oder sag: „Merk dir: …“)…"
+              className="flex-1 min-w-[220px] rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+            />
+            <DictateButton
+              voiceSettings={voiceSettings}
+              onLocalWhisperTranscribe={onLocalWhisperTranscribe}
+              onTranscript={(txt) => setInboxInput((p) => (p ? `${p} ${txt}` : txt))}
+              size="sm"
+            />
+            <button
+              type="submit"
+              className="flex items-center gap-1 rounded-xl bg-sky-600 hover:bg-sky-500 px-3.5 py-2 text-xs font-medium text-white"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Merken
+            </button>
+          </form>
+
+          <div className="space-y-2">
+            {inbox.length === 0 ? (
+              <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-8 text-center text-xs text-slate-400">
+                Deine Gedanken-Inbox ist leer. Sag per Sprache z. B.: „Merk dir: Offline-Cache für Klangraum bauen“.
+              </div>
+            ) : (
+              inbox.map((note) => (
+                <div
+                  key={note.id}
+                  className="flex flex-wrap items-center gap-3 rounded-xl bg-[#1d242e] border border-[#2a3441] px-4 py-3 text-xs"
+                >
+                  <span className="rounded-full bg-violet-500/15 border border-violet-400/30 px-2 py-0.5 text-[10px] text-violet-200 uppercase">
+                    {note.category}
+                  </span>
+                  <span className={`flex-1 min-w-[180px] text-sm ${note.processed ? 'line-through text-slate-500' : 'text-slate-100'}`}>
+                    {note.text}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api.createTask({ title: note.text, spaceId: note.spaceId, moduleId: note.moduleId })
+                      await api.updateInboxNote(note.id, { processed: true })
+                      onRefresh()
+                    }}
+                    className="rounded-lg bg-[#252f3d] hover:bg-[#313e50] px-2.5 py-1 text-[11px] text-sky-300"
+                  >
+                    → Als ToDo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api.deleteInboxNote(note.id)
+                      onRefresh()
+                    }}
+                    className="rounded p-1.5 text-slate-500 hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: PERSONAL ROUTINES */}
+      {tab === 'routines' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {routines.map((r) => (
+              <div
+                key={r.id}
+                className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-4 flex flex-col justify-between gap-3"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-white">{r.name}</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api.deleteRoutine(r.id)
+                        onRefresh()
+                      }}
+                      className="rounded p-1 text-slate-500 hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-400 leading-relaxed">{r.description}</p>
+                  {r.voiceTriggers.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {r.voiceTriggers.slice(0, 3).map((vt) => (
+                        <span
+                          key={vt}
+                          className="rounded-full bg-[#161b22] border border-[#2a3441] px-2 py-0.5 text-[10px] text-sky-300"
+                        >
+                          „{vt}“
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onRunRoutine?.(r.id)}
+                  className="w-full flex items-center justify-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 py-2 text-xs font-semibold text-white"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Routine ausführen
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault()
+              if (!newRoutineName.trim()) return
+              const steps: import('@shared/types').RoutineStep[] = []
+              if (newRoutineInternet !== 'none') {
+                steps.push({ type: 'set_internet', internetAction: newRoutineInternet })
+              }
+              if (newRoutineGaming !== 'none') {
+                steps.push({ type: 'set_gaming_mode', gamingMode: newRoutineGaming === 'on' })
+              }
+              const mins = Number(newRoutineTimerMins)
+              if (mins > 0) {
+                steps.push({ type: 'create_timer', timerMinutes: mins, timerTitle: `${newRoutineName.trim()} fertig` })
+              }
+              await api.createRoutine({
+                name: newRoutineName.trim(),
+                description: `Eigene Routine (${steps.length} Schritte)`,
+                voiceTriggers: newRoutineTrigger
+                  .split(',')
+                  .map((s) => s.trim().toLowerCase())
+                  .filter(Boolean),
+                steps
+              })
+              setNewRoutineName('')
+              setNewRoutineTrigger('')
+              onRefresh()
+            }}
+            className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-5 space-y-3 text-xs"
+          >
+            <h3 className="text-sm font-semibold text-white">Eigene Routine anlegen</h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <input
+                type="text"
+                value={newRoutineName}
+                onChange={(e) => setNewRoutineName(e.target.value)}
+                placeholder="Name (z. B. Deep Work, Klausur-Sprint)"
+                className="rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs text-white focus:outline-none"
+              />
+              <input
+                type="text"
+                value={newRoutineTrigger}
+                onChange={(e) => setNewRoutineTrigger(e.target.value)}
+                placeholder="Sprach-Auslöser (z. B. deep work starten, sprint)"
+                className="rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs text-white focus:outline-none"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Internetsperre</label>
+                <select
+                  value={newRoutineInternet}
+                  onChange={(e) => setNewRoutineInternet(e.target.value as 'none' | 'block' | 'allow')}
+                  className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 text-xs text-white focus:outline-none"
+                >
+                  <option value="none">Unverändert</option>
+                  <option value="block">Blockieren (Lokal)</option>
+                  <option value="allow">Erlauben</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Gaming / Cloud-Voice</label>
+                <select
+                  value={newRoutineGaming}
+                  onChange={(e) => setNewRoutineGaming(e.target.value as 'none' | 'on' | 'off')}
+                  className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 text-xs text-white focus:outline-none"
+                >
+                  <option value="none">Unverändert</option>
+                  <option value="on">Gaming-Modus AN (Cloud)</option>
+                  <option value="off">Gaming-Modus AUS (Lokal)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Timer (Min., 0 = aus)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={newRoutineTimerMins}
+                  onChange={(e) => setNewRoutineTimerMins(e.target.value)}
+                  className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 text-xs text-white focus:outline-none"
+                />
+              </div>
+              <div className="flex items-end">
+                <button
+                  type="submit"
+                  className="w-full rounded-xl bg-sky-600 hover:bg-sky-500 py-2 font-semibold text-white"
+                >
+                  Speichern
+                </button>
+              </div>
+            </div>
+          </form>
         </div>
       )}
     </div>

@@ -2,14 +2,18 @@ import React, { useEffect, useState } from 'react'
 import {
   AppWindow,
   Brain,
+  Calendar,
   CheckCircle2,
   Clock,
+  Cloud,
   Cpu,
   ExternalLink,
   FolderLock,
   FolderOpen,
+  Gamepad2,
   Globe,
   HardDrive,
+  Laptop,
   Mic,
   Play,
   Plus,
@@ -22,17 +26,21 @@ import {
   Terminal,
   Trash2,
   Volume2,
+  Webhook,
   WifiOff,
   XCircle
 } from 'lucide-react'
 import type {
   AllowedApp,
   AllowedAppCategory,
+  AllowedWebhook,
   AppLauncherConfig,
   AppLaunchLogEntry,
   AppSettings,
+  CalendarFeedConfig,
   InternetLogEntry,
   InternetPolicyMode,
+  PersonalOsConfig,
   SandboxConfig,
   SearchEngineId,
   StoragePathsConfig,
@@ -44,7 +52,7 @@ import type {
 import { api } from '../api'
 import { speakText } from '../utils/voiceEngine'
 
-export type SettingsTabId = 'internet' | 'sandbox' | 'apps' | 'voice' | 'storage' | 't3' | 'general'
+export type SettingsTabId = 'internet' | 'sandbox' | 'apps' | 'voice' | 'personal_os' | 'storage' | 't3' | 'general'
 
 interface Props {
   platform: 'win32' | 'darwin' | 'linux'
@@ -103,6 +111,12 @@ export const SettingsView: React.FC<Props> = ({
   const [customAppCategory, setCustomAppCategory] = useState<AllowedAppCategory>('utility')
   const [customAppIsBrowser, setCustomAppIsBrowser] = useState(false)
   const [appError, setAppError] = useState<string | null>(null)
+
+  const [newCalName, setNewCalName] = useState('')
+  const [newCalUrl, setNewCalUrl] = useState('')
+  const [newHookName, setNewHookName] = useState('')
+  const [newHookUrl, setNewHookUrl] = useState('')
+  const [newHookAliases, setNewHookAliases] = useState('')
 
   const [dataDir, setDataDir] = useState(storagePaths.dataDir)
   const [ankiStorageDir, setAnkiStorageDir] = useState(storagePaths.ankiStorageDir)
@@ -216,6 +230,21 @@ export const SettingsView: React.FC<Props> = ({
     }
   }
 
+  const updatePersonalOs = async (patch: Partial<PersonalOsConfig>) => {
+    setSaving(true)
+    try {
+      await api.updateSettings({
+        personalOs: {
+          ...settings.personalOs,
+          ...patch
+        }
+      })
+      onRefresh()
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const handleSaveDomainLists = async () => {
     const splitLines = (txt: string) =>
       txt
@@ -308,7 +337,17 @@ export const SettingsView: React.FC<Props> = ({
             }`}
           >
             <Mic className="h-3.5 w-3.5" />
-            Sprache & KI-Gehirn
+            Sprache &amp; KI-Gehirn
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('personal_os')}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
+              tab === 'personal_os' ? 'bg-sky-600 text-white' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Laptop className="h-3.5 w-3.5" />
+            Personal OS
           </button>
           <button
             type="button"
@@ -1206,6 +1245,58 @@ export const SettingsView: React.FC<Props> = ({
 
       {tab === 'voice' && (
         <div className="space-y-5">
+          {/* Gaming / Cloud-Voice Mode Card */}
+          <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-5 flex items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+                  settings.voice.gamingMode
+                    ? 'bg-violet-500/20 border-violet-400/50 text-violet-300'
+                    : 'bg-[#161b22] border-[#2d3746] text-slate-400'
+                }`}
+              >
+                <Gamepad2 className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-semibold text-white">
+                  Gaming- / Cloud-Sprachmodus (0 % GPU-Last)
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 max-w-2xl">
+                  Aktiviert <strong>sofort Cloud-Sprache statt lokalem Modell</strong> – selbst wenn
+                  dein Desktop-PC läuft! Stoppt Ollama sofort, entlädt lokales Whisper aus dem VRAM
+                  und routet alle Sprachbefehle über dein Cloud-Sprachgehirn (auch per 1-Klick in
+                  der Topbar oder Sprachbefehl <em>„Gaming-Modus an“</em> schaltbar).
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={saving}
+              onClick={async () => {
+                const next = !settings.voice.gamingMode
+                await api.setGamingMode(next)
+                if (next) onUnloadWhisper()
+                onRefresh()
+                showNotice(
+                  next
+                    ? 'Gaming-Modus AN: GPU/VRAM frei, Sprache nutzt Cloud.'
+                    : 'Gaming-Modus AUS: Standard-Sprachprofil aktiv.'
+                )
+              }}
+              className={`relative inline-flex h-7 shrink-0 cursor-pointer items-center rounded-full p-1 transition-colors ${
+                settings.voice.gamingMode ? 'bg-violet-500' : 'bg-slate-600'
+              }`}
+              style={{ width: '52px' }}
+            >
+              <span
+                className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                  settings.voice.gamingMode ? 'translate-x-6' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
           {/* Smart AI Voice Brain Card */}
           <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-5 space-y-4">
             <div className="flex items-center justify-between gap-4">
@@ -1215,13 +1306,12 @@ export const SettingsView: React.FC<Props> = ({
                 </div>
                 <div>
                   <h2 className="text-base font-semibold text-white">
-                    Smartes KI-Sprachgehirn (Versteht natürliche Sätze)
+                    Smartes KI-Sprachgehirn (Lokal ↔ Cloud Kaskade)
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5 max-w-xl">
-                    Statt starrer Befehle denkt eine schnelle KI über deinen Satz im App-Kontext nach
-                    (z. B. <em>„Gehe raus aus Embedded Systems und gehe in Projekte“</em>,{' '}
-                    <em>„Was steht an?“</em>, <em>„Erinnere mich jeden Monatsende an …“</em>) und
-                    führt die passenden Aktionen direkt aus.
+                    Auf deinem PC läuft standardmäßig lokales Ollama – auf dem Laptop, im
+                    Gaming-Modus oder wenn Ollama aus ist, übernimmt nahtlos dein Cloud-Sprachgehirn.
+                    <em> (Wird lokal pro Gerät in <code>device-profile.json</code> gespeichert!)</em>
                   </p>
                 </div>
               </div>
@@ -1248,7 +1338,7 @@ export const SettingsView: React.FC<Props> = ({
             {settings.voice.smartRouterEnabled && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-[#2a3441] text-xs">
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">KI-Gehirn Engine</label>
+                  <label className="block text-[11px] text-slate-400 mb-1">Primäre Engine</label>
                   <select
                     value={settings.voice.routerProvider}
                     onChange={(e) =>
@@ -1256,60 +1346,97 @@ export const SettingsView: React.FC<Props> = ({
                     }
                     className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 text-xs text-white focus:outline-none"
                   >
-                    <option value="ollama">Lokales Ollama (On-Demand, 0 €, 100 % privat)</option>
-                    <option value="openai_compatible">OpenAI-kompatible API (Cloud / LM Studio)</option>
+                    <option value="auto">Auto-Kaskade (PC: Ollama → Cloud; Laptop/Gaming: Cloud)</option>
+                    <option value="ollama">Nur lokales Ollama (On-Demand, 0 €)</option>
+                    <option value="gemini">Cloud: Google Gemini Flash (sehr schnell)</option>
+                    <option value="openai_compatible">Cloud: OpenAI / Groq / Custom API</option>
+                    <option value="claude_cli">Cloud: Claude CLI Abo (0 € extra API-Key)</option>
                     <option value="heuristic">Nur lokaler Smart-Parser (0 ms, ohne LLM)</option>
                   </select>
                 </div>
 
-                {settings.voice.routerProvider !== 'heuristic' && (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Lokales Ollama-Modell</label>
+                  <input
+                    type="text"
+                    value={settings.voice.routerModel}
+                    onChange={(e) => updateVoice({ routerModel: e.target.value })}
+                    placeholder="qwen3.5:9b"
+                    className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 font-mono text-xs text-white focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Cloud-Sprachgehirn (für Gaming / Laptop / Fallback)
+                  </label>
+                  <select
+                    value={settings.voice.cloudRouterProvider || 'gemini'}
+                    onChange={(e) => {
+                      const nextProv = e.target.value as 'gemini' | 'openai_compatible' | 'claude_cli'
+                      const defaultModel =
+                        nextProv === 'claude_cli'
+                          ? 'haiku'
+                          : nextProv === 'openai_compatible'
+                            ? 'gpt-4o-mini'
+                            : 'gemini-2.5-flash-lite'
+                      updateVoice({
+                        cloudRouterProvider: nextProv,
+                        cloudRouterModel: defaultModel
+                      })
+                    }}
+                    className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 text-xs text-white focus:outline-none"
+                  >
+                    <option value="gemini">Google Gemini Flash (API-Key)</option>
+                    <option value="claude_cli">Claude CLI Abo (headless, kein Extra-Key)</option>
+                    <option value="openai_compatible">OpenAI / Groq / OpenRouter API</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Cloud-Modell</label>
+                  <input
+                    type="text"
+                    value={settings.voice.cloudRouterModel || ''}
+                    onChange={(e) => updateVoice({ cloudRouterModel: e.target.value })}
+                    placeholder={
+                      settings.voice.cloudRouterProvider === 'claude_cli'
+                        ? 'haiku'
+                        : settings.voice.cloudRouterProvider === 'openai_compatible'
+                          ? 'gpt-4o-mini'
+                          : 'gemini-2.5-flash-lite'
+                    }
+                    className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 font-mono text-xs text-white focus:outline-none"
+                  />
+                </div>
+
+                {(settings.voice.routerProvider === 'openai_compatible' ||
+                  settings.voice.cloudRouterProvider === 'openai_compatible') && (
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Modell</label>
+                    <label className="block text-[11px] text-slate-400 mb-1">OpenAI-kompatible API-URL</label>
                     <input
                       type="text"
-                      value={settings.voice.routerModel}
-                      onChange={(e) => updateVoice({ routerModel: e.target.value })}
-                      placeholder="qwen3.5:9b"
+                      value={settings.voice.routerEndpoint}
+                      onChange={(e) => updateVoice({ routerEndpoint: e.target.value })}
+                      placeholder="https://api.openai.com/v1"
                       className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 font-mono text-xs text-white focus:outline-none"
                     />
                   </div>
                 )}
 
-                {settings.voice.routerProvider === 'ollama' && (
-                  <div className="flex items-end">
-                    <div className="rounded-xl bg-[#161b22] border border-[#2a3441] px-3 py-2 text-[11px] text-slate-400 w-full">
-                      Startet Ollama nur bei Sprachbefehl über Port{' '}
-                      <code className="text-violet-300">{settings.ollamaProxyPort}</code> &amp;
-                      stoppt automatisch im Leerlauf.
-                    </div>
+                {settings.voice.cloudRouterProvider !== 'claude_cli' && (
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Cloud API-Key (lokal in device-profile.json, nicht in Git)
+                    </label>
+                    <input
+                      type="password"
+                      value={settings.voice.routerApiKey}
+                      onChange={(e) => updateVoice({ routerApiKey: e.target.value })}
+                      placeholder="AIza… / sk-…"
+                      className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 font-mono text-xs text-white focus:outline-none"
+                    />
                   </div>
-                )}
-
-                {settings.voice.routerProvider === 'openai_compatible' && (
-                  <>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">API-URL</label>
-                      <input
-                        type="text"
-                        value={settings.voice.routerEndpoint}
-                        onChange={(e) => updateVoice({ routerEndpoint: e.target.value })}
-                        placeholder="https://api.openai.com/v1"
-                        className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 font-mono text-xs text-white focus:outline-none"
-                      />
-                    </div>
-                    <div className="md:col-span-3">
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        API-Key (optional für lokale Server)
-                      </label>
-                      <input
-                        type="password"
-                        value={settings.voice.routerApiKey}
-                        onChange={(e) => updateVoice({ routerApiKey: e.target.value })}
-                        placeholder="sk-…"
-                        className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-2.5 py-2 font-mono text-xs text-white focus:outline-none"
-                      />
-                    </div>
-                  </>
                 )}
               </div>
             )}
@@ -1586,6 +1713,277 @@ export const SettingsView: React.FC<Props> = ({
               <div>• <code>„Starte Anki“</code> → <code>„Antwort zeigen“</code>, <code>„Gut“</code>, <code>„Nochmal“</code></div>
               <div>• <strong>Wissensfragen &amp; Datei-Edits</strong> → gehen 1:1 ins T3-Code-Cloud-Fenster &amp; werden direkt abgeschickt!</div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'personal_os' && (
+        <div className="space-y-5">
+          {/* Device Profile (stored locally per machine!) */}
+          <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 border border-sky-400/30 text-sky-300">
+                <Laptop className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-semibold text-white">
+                  Geräte-Profil (lokal in <code>device-profile.json</code>)
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 max-w-2xl">
+                  Gerätespezifische Einstellungen (GPU vs. Laptop, App-Whitelist, Sandbox-Pfade,
+                  lokale/Cloud-Sprach-Engine) werden lokal auf diesem Gerät gespeichert – damit
+                  synchronisieren sich PC und MacBook über Nextcloud konfliktfrei.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Gerätename</label>
+                <input
+                  type="text"
+                  value={settings.personalOs.deviceName}
+                  onChange={(e) => updatePersonalOs({ deviceName: e.target.value })}
+                  className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs text-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Geräte-Rolle (steuert Auto-Kaskade)</label>
+                <select
+                  value={settings.personalOs.deviceRole}
+                  onChange={(e) =>
+                    updatePersonalOs({
+                      deviceRole: e.target.value as PersonalOsConfig['deviceRole']
+                    })
+                  }
+                  className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs text-white focus:outline-none"
+                >
+                  <option value="desktop_gpu">Desktop-PC mit GPU (nutzt lokal Ollama + Cloud bei Gaming)</option>
+                  <option value="laptop">Laptop / MacBook (bevorzugt direkt Cloud für Sprache)</option>
+                  <option value="homeserver">Homeserver (Headless / Handy-Zentrale)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Calendar Feeds (Nextcloud / Google .ics) */}
+          <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-5 space-y-4">
+            <div className="flex items-center gap-2">
+              <Calendar className="h-4 w-4 text-sky-400" />
+              <h3 className="text-sm font-semibold text-white">
+                Kalender-Feeds (Nextcloud / Google iCal `.ics`)
+              </h3>
+            </div>
+            <p className="text-xs text-slate-400">
+              Füge die private <code>.ics</code>-Adresse aus deinem Nextcloud- oder Google-Kalender
+              hinzu – dann kennt dein Morgen-Briefing und Sprachassistent automatisch deine Termine
+              (<em>„Guten Morgen“</em>, <em>„Was steht heute im Kalender?“</em>).
+            </p>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <input
+                type="text"
+                value={newCalName}
+                onChange={(e) => setNewCalName(e.target.value)}
+                placeholder="Name (z. B. Studium, Privat)"
+                className="w-44 rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs text-white focus:outline-none"
+              />
+              <input
+                type="url"
+                value={newCalUrl}
+                onChange={(e) => setNewCalUrl(e.target.value)}
+                placeholder="https://nextcloud.../remote.php/dav/public-calendars/...?export"
+                className="flex-1 min-w-[220px] rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 font-mono text-xs text-slate-200 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!newCalName.trim() || !newCalUrl.trim()) return
+                  const feed: CalendarFeedConfig = {
+                    id: `cal-${Date.now()}`,
+                    name: newCalName.trim(),
+                    url: newCalUrl.trim(),
+                    color: '#38bdf8',
+                    enabled: true
+                  }
+                  await updatePersonalOs({
+                    calendarFeeds: [...settings.personalOs.calendarFeeds, feed]
+                  })
+                  setNewCalName('')
+                  setNewCalUrl('')
+                  showNotice('Kalender-Feed gespeichert.')
+                }}
+                className="flex items-center gap-1 rounded-xl bg-sky-600 hover:bg-sky-500 px-3.5 py-2 text-xs font-medium text-white"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Hinzufügen
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {settings.personalOs.calendarFeeds.length === 0 ? (
+                <p className="text-xs text-slate-500">Noch kein Kalender-Feed eingebunden.</p>
+              ) : (
+                settings.personalOs.calendarFeeds.map((f) => (
+                  <div
+                    key={f.id}
+                    className="flex items-center gap-2.5 rounded-xl bg-[#161b22] border border-[#2a3441] px-3 py-2 text-xs"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={f.enabled}
+                      onChange={(e) =>
+                        updatePersonalOs({
+                          calendarFeeds: settings.personalOs.calendarFeeds.map((x) =>
+                            x.id === f.id ? { ...x, enabled: e.target.checked } : x
+                          )
+                        })
+                      }
+                    />
+                    <span className="font-medium text-white shrink-0">{f.name}</span>
+                    <span className="flex-1 font-mono text-[11px] text-slate-500 truncate">
+                      {f.url}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updatePersonalOs({
+                          calendarFeeds: settings.personalOs.calendarFeeds.filter((x) => x.id !== f.id)
+                        })
+                      }
+                      className="rounded p-1 text-slate-500 hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Homeserver / Home Assistant Webhooks */}
+          <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-5 space-y-4">
+            <div className="flex items-center gap-2">
+              <Webhook className="h-4 w-4 text-emerald-400" />
+              <h3 className="text-sm font-semibold text-white">
+                Homeserver / Home Assistant Webhooks (Whitelist)
+              </h3>
+            </div>
+            <p className="text-xs text-slate-400">
+              Erlaubte lokale Webhooks, die du per Sprache (z. B. <em>„Fokus-Licht an“</em>) oder
+              in Routinen auslösen kannst.
+            </p>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <input
+                type="text"
+                value={newHookName}
+                onChange={(e) => setNewHookName(e.target.value)}
+                placeholder="Name (z. B. Fokus-Licht)"
+                className="w-40 rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs text-white focus:outline-none"
+              />
+              <input
+                type="text"
+                value={newHookAliases}
+                onChange={(e) => setNewHookAliases(e.target.value)}
+                placeholder="Sprach-Aliasse (z. B. licht an)"
+                className="w-44 rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs text-white focus:outline-none"
+              />
+              <input
+                type="url"
+                value={newHookUrl}
+                onChange={(e) => setNewHookUrl(e.target.value)}
+                placeholder="http://homeassistant.local:8123/api/webhook/..."
+                className="flex-1 min-w-[200px] rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 font-mono text-xs text-slate-200 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!newHookName.trim() || !newHookUrl.trim()) return
+                  const hook: AllowedWebhook = {
+                    id: `hook-${Date.now()}`,
+                    name: newHookName.trim(),
+                    url: newHookUrl.trim(),
+                    method: 'POST',
+                    aliases: newHookAliases
+                      .split(',')
+                      .map((s) => s.trim().toLowerCase())
+                      .filter(Boolean),
+                    enabled: true
+                  }
+                  await updatePersonalOs({
+                    webhooks: [...settings.personalOs.webhooks, hook]
+                  })
+                  setNewHookName('')
+                  setNewHookAliases('')
+                  setNewHookUrl('')
+                  showNotice('Webhook hinzugefügt.')
+                }}
+                className="flex items-center gap-1 rounded-xl bg-sky-600 hover:bg-sky-500 px-3.5 py-2 text-xs font-medium text-white"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Hinzufügen
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {settings.personalOs.webhooks.map((w) => (
+                <div
+                  key={w.id}
+                  className="flex items-center gap-2.5 rounded-xl bg-[#161b22] border border-[#2a3441] px-3 py-2 text-xs"
+                >
+                  <input
+                    type="checkbox"
+                    checked={w.enabled}
+                    onChange={(e) =>
+                      updatePersonalOs({
+                        webhooks: settings.personalOs.webhooks.map((x) =>
+                          x.id === w.id ? { ...x, enabled: e.target.checked } : x
+                        )
+                      })
+                    }
+                  />
+                  <span className="font-medium text-white shrink-0">{w.name}</span>
+                  <span className="flex-1 font-mono text-[11px] text-slate-500 truncate">{w.url}</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await api.triggerWebhook(w.id)
+                      showNotice(res.message)
+                    }}
+                    className="rounded-lg bg-[#252f3d] hover:bg-[#313e50] px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    Test
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updatePersonalOs({
+                        webhooks: settings.personalOs.webhooks.filter((x) => x.id !== w.id)
+                      })
+                    }
+                    className="rounded p-1 text-slate-500 hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* OS-Wide Voice Trigger Info */}
+          <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-5 space-y-2 text-xs">
+            <div className="flex items-center gap-2 font-semibold text-white">
+              <Cloud className="h-4 w-4 text-violet-400" />
+              <span>OS-weiter Sprach-Auslöser (StreamDeck / Makrotaste / Kurzbefehl)</span>
+            </div>
+            <p className="text-slate-400">
+              Mit diesem lokalen Aufruf kannst du die Spracheingabe auch aus jedem Spiel oder anderen
+              Fenster heraus auslösen:
+            </p>
+            <code className="block rounded-xl bg-[#161b22] border border-[#2a3441] px-3 py-2 font-mono text-[11px] text-sky-300 break-all">
+              POST http://127.0.0.1:4330/api/voice/trigger?token={api.getToken()}
+            </code>
           </div>
         </div>
       )}

@@ -6,6 +6,8 @@ import {
   Cpu,
   Database,
   FolderOpen,
+  Gamepad2,
+  History,
   Mic,
   MicOff,
   PanelLeft,
@@ -16,7 +18,10 @@ import {
   Volume2
 } from 'lucide-react'
 import type {
+  AssistantUiAction,
+  DailyBriefingData,
   LearningModule,
+  LocalSearchHit,
   StudyTask,
   T3ThreadSummary,
   WorkspaceSnapshot,
@@ -35,6 +40,7 @@ import { StatsView } from './components/StatsView'
 import { SettingsView, type SettingsTabId } from './components/SettingsView'
 import { ModuleModal } from './components/ModuleModal'
 import { InternetApprovalModal } from './components/InternetApprovalModal'
+import { AssistantHistoryDrawer, type DrawerTab } from './components/AssistantHistoryDrawer'
 import { parseVoiceCommand } from './utils/voiceCommands'
 import {
   extractWakewordCommand,
@@ -70,6 +76,15 @@ export const App: React.FC = () => {
   const [editingModule, setEditingModule] = useState<LearningModule | null>(null)
   const [showSpaceModal, setShowSpaceModal] = useState(false)
   const [editingSpace, setEditingSpace] = useState<WorkspaceSpace | null>(null)
+
+  // Personal OS Drawer (Voice History, Local Content Search, Chat->Anki) & Briefing
+  const [briefing, setBriefing] = useState<DailyBriefingData | null>(null)
+  const [assistantDrawerOpen, setAssistantDrawerOpen] = useState(false)
+  const [assistantDrawerTab, setAssistantDrawerTab] = useState<DrawerTab>('history')
+  const [searchDrawerQuery, setSearchDrawerQuery] = useState('')
+  const [searchDrawerHits, setSearchDrawerHits] = useState<LocalSearchHit[]>([])
+  const lastAssistantTextCallbackRef = useRef<((text: string) => void) | null>(null)
+  const triggerVoiceRef = useRef<() => void>(() => {})
 
   // Voice state (STT + Local Whisper Worker + Wakeword + TTS + Smart AI Brain)
   const [isVoiceListening, setIsVoiceListening] = useState(false)
@@ -119,6 +134,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     fetchSnapshot(true)
+    api.getDailyBriefing().then(setBriefing).catch(() => {})
     const unsubscribe = api.subscribeEvents({
       onT3Status: (t3Status) => {
         setSnapshot((prev) => (prev ? { ...prev, t3Status } : prev))
@@ -131,6 +147,10 @@ export const App: React.FC = () => {
       },
       onWorkspaceChanged: () => {
         fetchSnapshot(false)
+        api.getDailyBriefing().then(setBriefing).catch(() => {})
+      },
+      onVoiceTrigger: () => {
+        triggerVoiceRef.current()
       },
       onInternetApproval: (req) => {
         setSnapshot((prev) => {
@@ -212,6 +232,12 @@ export const App: React.FC = () => {
         }
       } else if (data.type === 't3:last-assistant-text') {
         const txt = String(data.text || '').trim()
+        if (lastAssistantTextCallbackRef.current) {
+          const cb = lastAssistantTextCallbackRef.current
+          lastAssistantTextCallbackRef.current = null
+          cb(txt)
+          return
+        }
         const voice = snapshotRef.current?.settings.voice
         if (txt && voice) {
           speakText(txt, voice, api.getToken(), true)
@@ -443,6 +469,151 @@ export const App: React.FC = () => {
     navigateT3('/settings/providers')
   }, [navigateT3])
 
+  const applyAssistantUiActions = useCallback(
+    (uiActions: AssistantUiAction[], snap: WorkspaceSnapshot, fallbackPrompt = '', hasSpokenReply = false) => {
+      for (const act of uiActions) {
+        switch (act.type) {
+          case 'stop_speaking':
+            stopSpeaking()
+            break
+          case 'read_last_answer':
+            sendToT3Iframe({ type: 'lernapp:read-last-assistant' })
+            break
+          case 'unload_whisper':
+            handleUnloadWhisper()
+            break
+          case 'show_search_results':
+            setSearchDrawerQuery(act.query)
+            setSearchDrawerHits(act.hits)
+            setAssistantDrawerTab('search')
+            setAssistantDrawerOpen(true)
+            break
+          case 'open_hub':
+            setActiveView('hub')
+            break
+          case 'switch_space':
+            handleSelectSpace(act.spaceId)
+            break
+          case 'leave_module':
+            setActiveModuleId(null)
+            setActiveThreadId(null)
+            selectT3Project(null)
+            break
+          case 'open_module': {
+            const mod = snap.modules.find((m) => m.id === act.moduleId) || null
+            setActiveSpaceId(act.spaceId)
+            setActiveModuleId(act.moduleId)
+            setActiveThreadId(null)
+            selectT3Project(mod)
+            break
+          }
+          case 'open_view':
+            if (act.view === 'settings') {
+              const validTabs: SettingsTabId[] = [
+                'internet',
+                'sandbox',
+                'apps',
+                'voice',
+                'personal_os',
+                'storage',
+                't3',
+                'general'
+              ]
+              setSettingsInitialTab(
+                act.tab && validTabs.includes(act.tab as SettingsTabId)
+                  ? (act.tab as SettingsTabId)
+                  : 'internet'
+              )
+            } else if (act.view === 'lists') {
+              const validListTabs: ListsViewTab[] = ['todos', 'lists', 'reminders', 'inbox', 'routines']
+              setListsInitialTab(
+                act.tab && validListTabs.includes(act.tab as ListsViewTab)
+                  ? (act.tab as ListsViewTab)
+                  : 'todos'
+              )
+            }
+            setActiveView(act.view)
+            break
+          case 'open_list':
+            setListsInitialId(act.listId)
+            setListsInitialTab('lists')
+            setActiveView('lists')
+            break
+          case 'start_anki_study': {
+            const learnSpace = snap.spaces.find((s) => s.features.anki)
+            if (learnSpace) setActiveSpaceId(learnSpace.id)
+            setAnkiStudyModuleId(act.moduleId || '__ALL__')
+            setActiveView('anki')
+            break
+          }
+          case 'send_to_t3': {
+            if (act.moduleId) {
+              const mod = snap.modules.find((m) => m.id === act.moduleId) || null
+              if (mod) {
+                setActiveSpaceId(mod.spaceId)
+                setActiveModuleId(mod.id)
+                setActiveThreadId(null)
+                selectT3Project(mod)
+              }
+            } else if (act.spaceId) {
+              handleSelectSpace(act.spaceId)
+            } else {
+              setActiveView('chat')
+            }
+            setTimeout(() => {
+              sendToT3Iframe({
+                type: 'lernapp:insert-prompt',
+                text: act.prompt,
+                submit: Boolean(act.autoSubmit),
+                preferredCloudModel: act.preferredCloudModel || ''
+              })
+            }, act.moduleId || act.spaceId ? 380 : 80)
+            if (!hasSpokenReply) {
+              showToast(
+                act.autoSubmit
+                  ? `An KI gesendet: „${fallbackPrompt}“`
+                  : `In KI-Chat eingefügt: „${fallbackPrompt}“`
+              )
+            }
+            break
+          }
+        }
+      }
+    },
+    [handleSelectSpace, handleUnloadWhisper, selectT3Project, sendToT3Iframe, showToast]
+  )
+
+  const handleRunRoutine = useCallback(
+    async (routineId: string) => {
+      const snap = snapshotRef.current
+      if (!snap) return
+      const res = await api.runRoutine(routineId)
+      await fetchSnapshot(false)
+      applyAssistantUiActions(res.uiActions, snap, '', Boolean(res.spokenSummary))
+      if (res.spokenSummary) {
+        showToast(res.spokenSummary, 5500)
+        if (snap.settings.voice.ttsEnabled) {
+          speakText(res.spokenSummary, snap.settings.voice, api.getToken())
+        }
+      }
+    },
+    [applyAssistantUiActions, fetchSnapshot, showToast]
+  )
+
+  const handleToggleGamingMode = useCallback(async () => {
+    const snap = snapshotRef.current
+    if (!snap) return
+    const next = !snap.settings.voice.gamingMode
+    await api.setGamingMode(next)
+    if (next) handleUnloadWhisper()
+    await fetchSnapshot(false)
+    showToast(
+      next
+        ? 'Gaming-Modus AN: Ollama & GPU-Whisper gestoppt – Sprache läuft über Cloud.'
+        : 'Gaming-Modus AUS: Normales Sprachprofil aktiv.'
+    )
+  }, [fetchSnapshot, handleUnloadWhisper, showToast])
+
   // Central Smart AI Voice Command Executor
   const executeVoiceOrTextCommand = useCallback(
     async (rawText: string) => {
@@ -487,96 +658,7 @@ export const App: React.FC = () => {
           await fetchSnapshot(false)
         }
 
-        for (const act of res.uiActions) {
-          switch (act.type) {
-            case 'stop_speaking':
-              stopSpeaking()
-              break
-            case 'read_last_answer':
-              sendToT3Iframe({ type: 'lernapp:read-last-assistant' })
-              break
-            case 'open_hub':
-              setActiveView('hub')
-              break
-            case 'switch_space':
-              handleSelectSpace(act.spaceId)
-              break
-            case 'leave_module':
-              setActiveModuleId(null)
-              setActiveThreadId(null)
-              selectT3Project(null)
-              break
-            case 'open_module': {
-              const mod = snap.modules.find((m) => m.id === act.moduleId) || null
-              setActiveSpaceId(act.spaceId)
-              setActiveModuleId(act.moduleId)
-              setActiveThreadId(null)
-              selectT3Project(mod)
-              break
-            }
-            case 'open_view':
-              if (act.view === 'settings') {
-                const validTabs: SettingsTabId[] = ['internet', 'sandbox', 'apps', 'voice', 'storage', 't3', 'general']
-                setSettingsInitialTab(
-                  act.tab && validTabs.includes(act.tab as SettingsTabId)
-                    ? (act.tab as SettingsTabId)
-                    : 'internet'
-                )
-              } else if (act.view === 'lists') {
-                const validListTabs: ListsViewTab[] = ['todos', 'lists', 'reminders']
-                setListsInitialTab(
-                  act.tab && validListTabs.includes(act.tab as ListsViewTab)
-                    ? (act.tab as ListsViewTab)
-                    : 'todos'
-                )
-              }
-              setActiveView(act.view)
-              break
-            case 'open_list':
-              setListsInitialId(act.listId)
-              setListsInitialTab('lists')
-              setActiveView('lists')
-              break
-            case 'start_anki_study': {
-              const learnSpace = snap.spaces.find((s) => s.features.anki)
-              if (learnSpace) setActiveSpaceId(learnSpace.id)
-              setAnkiStudyModuleId(act.moduleId || '__ALL__')
-              setActiveView('anki')
-              break
-            }
-            case 'send_to_t3': {
-              if (act.moduleId) {
-                const mod = snap.modules.find((m) => m.id === act.moduleId) || null
-                if (mod) {
-                  setActiveSpaceId(mod.spaceId)
-                  setActiveModuleId(mod.id)
-                  setActiveThreadId(null)
-                  selectT3Project(mod)
-                }
-              } else if (act.spaceId) {
-                handleSelectSpace(act.spaceId)
-              } else {
-                setActiveView('chat')
-              }
-              setTimeout(() => {
-                sendToT3Iframe({
-                  type: 'lernapp:insert-prompt',
-                  text: act.prompt,
-                  submit: Boolean(act.autoSubmit),
-                  preferredCloudModel: act.preferredCloudModel || ''
-                })
-              }, act.moduleId || act.spaceId ? 380 : 80)
-              if (!res.spokenReply) {
-                showToast(
-                  act.autoSubmit
-                    ? `An KI gesendet: „${rawText.trim()}“`
-                    : `In KI-Chat eingefügt: „${rawText.trim()}“`
-                )
-              }
-              break
-            }
-          }
-        }
+        applyAssistantUiActions(res.uiActions, snap, rawText.trim(), Boolean(res.spokenReply))
 
         if (res.spokenReply) {
           reply(res.spokenReply)
@@ -591,11 +673,9 @@ export const App: React.FC = () => {
       activeModuleId,
       activeSpaceId,
       activeView,
+      applyAssistantUiActions,
       fetchSnapshot,
-      handleSelectSpace,
       inAnkiStudy,
-      selectT3Project,
-      sendToT3Iframe,
       showToast
     ]
   )
@@ -615,7 +695,8 @@ export const App: React.FC = () => {
 
     stopSpeaking()
 
-    if (snap.settings.voice.sttEngine === 'whisper_local') {
+    // In Gaming Mode, ALWAYS skip local GPU Whisper so 100% of VRAM stays free for games!
+    if (snap.settings.voice.sttEngine === 'whisper_local' && !snap.settings.voice.gamingMode) {
       playVoiceChime('start')
       await transcribeWithLocalWhisper((text) => {
         if (text.trim()) executeVoiceOrTextCommand(text.trim())
@@ -656,6 +737,9 @@ export const App: React.FC = () => {
     if (rec) activeSpeechStopRef.current = rec.stop
     else setIsVoiceListening(false)
   }, [executeVoiceOrTextCommand, isVoiceListening, showToast, transcribeWithLocalWhisper])
+
+  // Keep remote SSE voice trigger pointed at latest handler
+  triggerVoiceRef.current = handleTriggerVoiceCommand
 
   // Global keyboard shortcut: Alt+Space triggers Voice Command / Chat Dictation anywhere!
   useEffect(() => {
@@ -1012,6 +1096,44 @@ export const App: React.FC = () => {
               <Volume2 className="h-3.5 w-3.5" />
             </button>
 
+            {/* 1-Click Gaming / Cloud-Voice Mode Toggle (frees GPU/VRAM immediately!) */}
+            <button
+              type="button"
+              onClick={handleToggleGamingMode}
+              title={
+                snapshot.settings.voice.gamingMode
+                  ? 'Gaming-Modus AKTIV (GPU frei, Sprache nutzt Cloud) – Klicken zum Beenden'
+                  : 'Gaming- / Cloud-Sprachmodus aktivieren (stoppt Ollama & GPU-Whisper, nutzt Cloud für Sprache)'
+              }
+              className={`flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium border transition-colors ${
+                snapshot.settings.voice.gamingMode
+                  ? 'bg-violet-500/20 border-violet-400/50 text-violet-200 hover:bg-violet-500/30'
+                  : 'bg-[#212936] border-[#303c4e] text-slate-400 hover:bg-[#2a3546] hover:text-slate-200'
+              }`}
+            >
+              <Gamepad2 className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">
+                {snapshot.settings.voice.gamingMode ? 'Gaming · Cloud' : 'Gaming'}
+              </span>
+            </button>
+
+            {/* Assistant History, Local Content Search & Chat->Anki Drawer */}
+            <button
+              type="button"
+              onClick={() => {
+                setAssistantDrawerTab('history')
+                setAssistantDrawerOpen((v) => !v)
+              }}
+              title="Assistenten-Verlauf, Dateisuche & Chat → Anki"
+              className={`rounded-lg p-1.5 transition-colors ${
+                assistantDrawerOpen
+                  ? 'bg-sky-500/20 text-sky-300'
+                  : 'text-slate-400 hover:bg-[#252f3d] hover:text-white'
+              }`}
+            >
+              <History className="h-3.5 w-3.5" />
+            </button>
+
             {/* Due Reminders Alert Pill */}
             {(snapshot.dueReminders?.length || 0) > 0 && (
               <button
@@ -1253,6 +1375,8 @@ export const App: React.FC = () => {
                   tasks={snapshot.tasks}
                   lists={snapshot.lists || []}
                   dueReminders={snapshot.dueReminders || []}
+                  routines={snapshot.routines || []}
+                  briefing={briefing}
                   threads={snapshot.threads}
                   cards={snapshot.cards}
                   voiceSettings={snapshot.settings.voice}
@@ -1264,6 +1388,15 @@ export const App: React.FC = () => {
                   onOpenLists={(tabName) => {
                     setListsInitialTab(tabName || 'todos')
                     setActiveView('lists')
+                  }}
+                  onRunRoutine={handleRunRoutine}
+                  onSpeakBriefing={async () => {
+                    const fresh = await api.getDailyBriefing(true).catch(() => briefing)
+                    if (fresh) {
+                      setBriefing(fresh)
+                      showToast(fresh.spokenSummary, 7000)
+                      speakText(fresh.spokenSummary, snapshot.settings.voice, api.getToken(), true)
+                    }
                   }}
                   onAddSpace={() => {
                     setEditingSpace(null)
@@ -1320,11 +1453,14 @@ export const App: React.FC = () => {
                   lists={snapshot.lists || []}
                   reminders={snapshot.reminders || []}
                   dueReminders={snapshot.dueReminders || []}
+                  inbox={snapshot.inbox || []}
+                  routines={snapshot.routines || []}
                   activeSpaceId={activeSpace.id}
                   voiceSettings={snapshot.settings.voice}
                   initialTab={listsInitialTab}
                   initialListId={listsInitialId}
                   onLocalWhisperTranscribe={transcribeWithLocalWhisper}
+                  onRunRoutine={handleRunRoutine}
                   onRefresh={() => fetchSnapshot(false)}
                   onSelectModuleChat={(modId) => {
                     const mod = snapshot.modules.find((m) => m.id === modId) || null
@@ -1441,6 +1577,31 @@ export const App: React.FC = () => {
         onDecide={async (id, action) => {
           await api.resolveInternetApproval(id, action)
         }}
+      />
+
+      {/* Personal OS Assistant Drawer (History, Sandbox Content Search, Chat->Anki) */}
+      <AssistantHistoryDrawer
+        open={assistantDrawerOpen}
+        initialTab={assistantDrawerTab}
+        history={snapshot.assistantHistory || []}
+        initialSearchQuery={searchDrawerQuery}
+        initialSearchHits={searchDrawerHits}
+        activeModule={activeModule}
+        modules={snapshot.modules}
+        voiceSettings={snapshot.settings.voice}
+        onClose={() => setAssistantDrawerOpen(false)}
+        onRefresh={() => fetchSnapshot(false)}
+        onRequestLastAssistantText={(cb) => {
+          lastAssistantTextCallbackRef.current = cb
+          sendToT3Iframe({ type: 'lernapp:read-last-assistant' })
+          setTimeout(() => {
+            if (lastAssistantTextCallbackRef.current === cb) {
+              lastAssistantTextCallbackRef.current = null
+              cb('')
+            }
+          }, 1500)
+        }}
+        onShowToast={(msg) => showToast(msg)}
       />
     </div>
   )

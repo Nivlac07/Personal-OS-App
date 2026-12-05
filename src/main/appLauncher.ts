@@ -600,6 +600,7 @@ export interface SandboxFileCandidate {
   fullPath: string
   name: string
   extension: string
+  isDirectory?: boolean
   score: number
 }
 
@@ -675,6 +676,7 @@ export function findFilesInSandbox(
   effectiveRoots: string[],
   options: {
     preferredExtension?: string | null
+    preferDirectory?: boolean
     targetApp?: AllowedApp
     maxCandidates?: number
   } = {}
@@ -682,44 +684,126 @@ export function findFilesInSandbox(
   const rawTrimmed = fileQuery.trim()
   if (!rawTrimmed) return []
 
-  // Direct absolute path inside sandbox?
+  // Direct absolute path (file OR directory) inside sandbox?
   if (path.isAbsolute(rawTrimmed) && fs.existsSync(rawTrimmed)) {
     const abs = path.resolve(rawTrimmed)
     const check = checkSandboxAccess(abs, sandbox, effectiveRoots)
-    if (check.allowed && !isDangerousFileExtension(abs) && fs.statSync(abs).isFile()) {
-      return [
-        {
-          fullPath: abs,
-          name: path.basename(abs),
-          extension: path.extname(abs).toLowerCase(),
-          score: 200
-        }
-      ]
+    if (check.allowed) {
+      const stat = fs.statSync(abs)
+      if (stat.isDirectory()) {
+        return [
+          {
+            fullPath: abs,
+            name: path.basename(abs),
+            extension: '',
+            isDirectory: true,
+            score: 200
+          }
+        ]
+      }
+      if (stat.isFile() && !isDangerousFileExtension(abs)) {
+        return [
+          {
+            fullPath: abs,
+            name: path.basename(abs),
+            extension: path.extname(abs).toLowerCase(),
+            isDirectory: false,
+            score: 200
+          }
+        ]
+      }
     }
     return []
   }
 
+  const wantsDirectory =
+    Boolean(options.preferDirectory) ||
+    /\b(ordner|unterordner|verzeichnis|folder|projektordner)\b/i.test(rawTrimmed)
+
   let extHint = normalizeExtensionHint(options.preferredExtension)
-  let queryForTokens = rawTrimmed
+  const queryForTokens = rawTrimmed
   // Detect inline extension hint inside query ("Blatt 7 pdf", "Blatt 7.pdf", "die PDF Blatt 7")
   const inlineExtMatch = queryForTokens.match(/\b(pdf|markdown|md|docx|word|xlsx|excel|pptx|txt|tex|html)\b/i)
   if (!extHint && inlineExtMatch) {
     extHint = normalizeExtensionHint(inlineExtMatch[1])
   }
-  // Remove standalone type words from token requirements if we also have other tokens
+  // Remove standalone type/filler words from token requirements so "meinen Elektronik Lab 1 Bericht Ordner" matches cleanly
   const strippedQuery = queryForTokens
-    .replace(/\b(pdf|markdown|datei|dokument|file)\b/gi, ' ')
+    .replace(/\b(mein|meinen|meine|meinem|der|die|das|den|dem|ein|einen|eine|bitte|pdf|markdown|datei|dokument|file|ordner|unterordner|verzeichnis|folder|projektordner)\b/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   const qNorm = normalizeMatchText(strippedQuery || rawTrimmed)
   const rawNorm = normalizeMatchText(rawTrimmed)
   const tokens = qNorm.split(/\s+/).filter((t) => t.length >= 1)
+  const lastToken = tokens[tokens.length - 1] || ''
 
   const uniqueRoots = Array.from(new Set(searchRoots.filter((r) => r && fs.existsSync(r))))
   const seenPaths = new Set<string>()
   const matches: SandboxFileCandidate[] = []
   let visited = 0
-  const MAX_VISITED = 3000
+  const MAX_VISITED = 4000
+
+  const scoreCandidate = (
+    full: string,
+    entryName: string,
+    isDir: boolean,
+    rootBonus: number
+  ) => {
+    const dedupKey = process.platform === 'win32' ? full.toLowerCase() : full
+    if (seenPaths.has(dedupKey)) return
+
+    const ext = isDir ? '' : path.extname(entryName).toLowerCase()
+    const nameNorm = normalizeMatchText(entryName)
+    const stemNorm = isDir ? nameNorm : normalizeMatchText(path.basename(entryName, ext))
+    const pathNorm = normalizeMatchText(full)
+
+    let score = 0
+    if (nameNorm === rawNorm || stemNorm === qNorm || nameNorm === qNorm) score = 100
+    else if (nameNorm.includes(qNorm) || stemNorm.includes(qNorm)) score = 78
+    else if (tokens.length > 0 && tokens.every((t) => nameNorm.includes(t))) score = 68
+    else if (tokens.length > 0 && tokens.every((t) => pathNorm.includes(t))) {
+      score = 52
+      // Strong bonus if the entry's own name matches the final/specific token (e.g. "Bericht" in ".../Lab 1/Bericht")
+      if (lastToken && (nameNorm === lastToken || stemNorm === lastToken)) {
+        score += 30
+      } else if (lastToken && nameNorm.includes(lastToken)) {
+        score += 18
+      }
+    } else {
+      return
+    }
+
+    const check = checkSandboxAccess(full, sandbox, effectiveRoots)
+    if (!check.allowed) return
+
+    seenPaths.add(dedupKey)
+    if (isDir) {
+      if (wantsDirectory) score += 55
+      else if (extHint) score -= 40
+      else if (options.targetApp && (options.targetApp.category === 'editor' || norm(options.targetApp.name).includes('code'))) {
+        // Editors like VS Code commonly open project folders too
+        score += 10
+      } else {
+        score -= 10
+      }
+    } else {
+      if (wantsDirectory) score -= 30
+      if (extHint && ext === extHint) {
+        score += 55
+      } else if (!extHint) {
+        score += computeAppExtensionBonus(ext, options.targetApp)
+      }
+    }
+
+    score += rootBonus
+    matches.push({
+      fullPath: full,
+      name: entryName,
+      extension: ext,
+      isDirectory: isDir,
+      score
+    })
+  }
 
   const walk = (dir: string, depth: number, rootBonus: number) => {
     if (depth > 5 || visited >= MAX_VISITED) return
@@ -735,51 +819,23 @@ export function findFilesInSandbox(
       const full = path.join(dir, entry.name)
       if (entry.isDirectory()) {
         if (IGNORED_SCAN_DIRS.has(entry.name)) continue
+        visited++
+        scoreCandidate(full, entry.name, true, rootBonus)
         walk(full, depth + 1, rootBonus)
       } else {
         visited++
         if (isDangerousFileExtension(full)) continue
-        const dedupKey = process.platform === 'win32' ? full.toLowerCase() : full
-        if (seenPaths.has(dedupKey)) continue
-
-        const ext = path.extname(entry.name).toLowerCase()
-        const nameNorm = normalizeMatchText(entry.name)
-        const stemNorm = normalizeMatchText(path.basename(entry.name, ext))
-        const pathNorm = normalizeMatchText(full)
-
-        let score = 0
-        if (nameNorm === rawNorm || stemNorm === qNorm || nameNorm === qNorm) score = 100
-        else if (nameNorm.includes(qNorm) || stemNorm.includes(qNorm)) score = 78
-        else if (tokens.length > 0 && tokens.every((t) => nameNorm.includes(t))) score = 65
-        else if (tokens.length > 0 && tokens.every((t) => pathNorm.includes(t))) score = 48
-        else continue
-
-        const check = checkSandboxAccess(full, sandbox, effectiveRoots)
-        if (!check.allowed) continue
-
-        seenPaths.add(dedupKey)
-        if (extHint && ext === extHint) {
-          score += 55
-        } else if (!extHint) {
-          score += computeAppExtensionBonus(ext, options.targetApp)
-        }
-        score += rootBonus
-
-        matches.push({
-          fullPath: full,
-          name: entry.name,
-          extension: ext,
-          score
-        })
+        scoreCandidate(full, entry.name, false, rootBonus)
       }
     }
   }
 
   uniqueRoots.forEach((root, idx) => {
+    scoreCandidate(root, path.basename(root), true, idx === 0 ? 15 : 0)
     walk(root, 0, idx === 0 ? 15 : 0)
   })
 
-  matches.sort((a, b) => b.score - a.score || a.name.length - b.name.length)
+  matches.sort((a, b) => b.score - a.score || a.fullPath.length - b.fullPath.length)
   return matches.slice(0, options.maxCandidates || 8)
 }
 
@@ -1106,11 +1162,15 @@ export function launchFileInWhitelistedApp(
     appName: app.name,
     detail: found.fullPath,
     allowed: true,
-    reason: 'Sandbox-Datei in Whitelist-App geöffnet'
+    reason: found.isDirectory
+      ? 'Sandbox-Ordner in Whitelist-App geöffnet'
+      : 'Sandbox-Datei in Whitelist-App geöffnet'
   })
   return {
     ok: true,
-    message: `Ich öffne ${found.name} mit ${app.name}.`,
+    message: found.isDirectory
+      ? `Ich öffne den Ordner ${found.name} mit ${app.name}.`
+      : `Ich öffne ${found.name} mit ${app.name}.`,
     log,
     appName: app.name,
     openedFile: found,

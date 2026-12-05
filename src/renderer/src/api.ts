@@ -5,11 +5,18 @@ import type {
   AppLauncherConfig,
   AppSettings,
   AssistantCommandResponse,
+  AssistantUiAction,
+  CalendarEventItem,
   CustomList,
+  DailyBriefingData,
+  InboxNote,
   LearningModule,
+  LocalSearchHit,
   ModuleFileNode,
+  PersonalRoutine,
   Reminder,
   ReminderRecurrence,
+  RoutineStep,
   StoragePathsConfig,
   StudyTask,
   T3Status,
@@ -63,6 +70,7 @@ export const api = {
     onT3Status?: (status: T3Status) => void
     onOllamaStatus?: (status: WorkspaceSnapshot['ollamaStatus']) => void
     onWorkspaceChanged?: () => void
+    onVoiceTrigger?: () => void
     onInternetApproval?: (req: WorkspaceSnapshot['pendingInternetApprovals'][number]) => void
     onInternetApprovalResolved?: (info: { id: string; host: string; action: string }) => void
     onInternetLog?: (entry: WorkspaceSnapshot['internetLogs'][number]) => void
@@ -80,6 +88,9 @@ export const api = {
     })
     es.addEventListener('workspace_changed', () => {
       handlers.onWorkspaceChanged?.()
+    })
+    es.addEventListener('voice_trigger', () => {
+      handlers.onVoiceTrigger?.()
     })
     es.addEventListener('internet_approval', (e) => {
       try {
@@ -408,6 +419,100 @@ export const api = {
 
   clearAppLaunchLogs(): Promise<{ ok: boolean }> {
     return request('/api/apps/clear-logs', { method: 'POST' })
+  },
+
+  openSandboxFile(filePath: string, appName?: string): Promise<{ ok: boolean; message: string }> {
+    return request('/api/apps/open-file', {
+      method: 'POST',
+      body: JSON.stringify({ filePath, appName })
+    })
+  },
+
+  // Gaming / Cloud-Voice Mode & Personal OS
+  setGamingMode(enabled: boolean): Promise<{ settings: AppSettings }> {
+    return request('/api/voice/gaming-mode', {
+      method: 'POST',
+      body: JSON.stringify({ enabled })
+    })
+  },
+
+  clearAssistantHistory(): Promise<{ ok: boolean }> {
+    return request('/api/assistant/clear-history', { method: 'POST' })
+  },
+
+  getDailyBriefing(refresh = false): Promise<DailyBriefingData> {
+    return request(`/api/briefing${refresh ? '?refresh=1' : ''}`)
+  },
+
+  getCalendarEvents(days = 7, refresh = false): Promise<{ events: CalendarEventItem[] }> {
+    return request(`/api/calendar/events?days=${days}${refresh ? '&refresh=1' : ''}`)
+  },
+
+  searchLocalContent(query: string, maxHits = 15): Promise<{ hits: LocalSearchHit[] }> {
+    return request('/api/search/content', {
+      method: 'POST',
+      body: JSON.stringify({ query, maxHits })
+    })
+  },
+
+  createRoutine(input: {
+    name: string
+    description?: string
+    icon?: PersonalRoutine['icon']
+    color?: string
+    voiceTriggers?: string[]
+    steps?: RoutineStep[]
+  }): Promise<{ routine: PersonalRoutine }> {
+    return request('/api/routines', { method: 'POST', body: JSON.stringify(input) })
+  },
+
+  deleteRoutine(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/routines/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  },
+
+  runRoutine(id: string): Promise<{
+    ok: boolean
+    spokenSummary: string
+    uiActions: AssistantUiAction[]
+    mutatedState: boolean
+  }> {
+    return request(`/api/routines/${encodeURIComponent(id)}/run`, { method: 'POST' })
+  },
+
+  createInboxNote(input: {
+    text: string
+    category?: InboxNote['category']
+    spaceId?: string | null
+    moduleId?: string | null
+  }): Promise<{ note: InboxNote }> {
+    return request('/api/inbox', { method: 'POST', body: JSON.stringify(input) })
+  },
+
+  updateInboxNote(id: string, patch: Partial<InboxNote>): Promise<{ note: InboxNote }> {
+    return request(`/api/inbox/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch)
+    })
+  },
+
+  deleteInboxNote(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/inbox/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  },
+
+  extractAnkiFromText(text: string): Promise<{
+    cards: Array<{ front: string; back: string; tags: string[] }>
+  }> {
+    return request('/api/anki/extract-from-text', {
+      method: 'POST',
+      body: JSON.stringify({ text })
+    })
+  },
+
+  triggerWebhook(idOrName: string): Promise<{ ok: boolean; message: string }> {
+    return request('/api/webhooks/trigger', {
+      method: 'POST',
+      body: JSON.stringify({ idOrName })
+    })
   },
 
   createCard(input: {

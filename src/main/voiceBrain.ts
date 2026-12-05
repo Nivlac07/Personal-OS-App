@@ -1,8 +1,16 @@
+import crypto from 'crypto'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import { spawn } from 'child_process'
 import type {
   AssistantCommandResponse,
+  AssistantHistoryEntry,
   AssistantUiAction,
   CustomList,
+  InboxNote,
   LearningModule,
+  PersonalRoutine,
   Reminder,
   ReminderRecurrence,
   StudyTask,
@@ -21,6 +29,12 @@ import {
   normalizeExtensionHint,
   type SandboxFileCandidate
 } from './appLauncher.ts'
+import { fetchCalendarEvents } from './calendar.ts'
+import {
+  buildDailyBriefing,
+  searchContentInSandbox,
+  triggerWhitelistedWebhook
+} from './localSearch.ts'
 
 export interface VoiceMemoryTurn {
   timestamp: number
@@ -40,13 +54,24 @@ export interface LastFileLookupMemory {
 
 const VOICE_MEMORY_TTL_MS = 30 * 60 * 1000
 const MAX_VOICE_MEMORY_TURNS = 8
+const MAX_HISTORY_ENTRIES = 25
 
 let recentVoiceTurns: VoiceMemoryTurn[] = []
 let lastFileLookup: LastFileLookupMemory | null = null
+let assistantHistory: AssistantHistoryEntry[] = []
 
 export function resetVoiceMemory(): void {
   recentVoiceTurns = []
   lastFileLookup = null
+  assistantHistory = []
+}
+
+export function getAssistantHistory(): AssistantHistoryEntry[] {
+  return [...assistantHistory]
+}
+
+export function clearAssistantHistory(): void {
+  assistantHistory = []
 }
 
 function getFreshVoiceTurns(nowMs = Date.now()): VoiceMemoryTurn[] {
@@ -105,6 +130,11 @@ interface RawBrainAction {
   preferredExtension?: string
   query?: string
   url?: string
+  routineName?: string
+  webhookName?: string
+  gamingMode?: boolean
+  inboxText?: string
+  inboxCategory?: InboxNote['category']
   prompt?: string
   autoSubmit?: boolean
   preferCloud?: boolean
@@ -169,15 +199,22 @@ Verfügbare Aktionen im Array "actions" (mehrere Aktionen in Reihenfolge erlaubt
 16. {"type":"read_last_answer"} — Letzte KI-Antwort aus T3 Code vorlesen
 17. {"type":"open_app","appName":"Firefox"} — Eine vom Nutzer freigegebene Anwendung öffnen (z.B. Firefox, Spotify, Obsidian, VS Code)
 18. {"type":"browser_search","browserName":"Firefox","query":"Suchbegriff","url":"optional https://..."} — Freigegebenen Browser öffnen und nach einem Begriff suchen oder eine Website öffnen
-19. {"type":"open_file_in_app","fileQuery":"Blatt 5","appName":"Firefox","preferredExtension":".pdf"} — Eine lokale Datei aus den erlaubten Ordnern mit einer freigegebenen App öffnen (OHNE sie zu bearbeiten!; fileQuery darf auch ein exakter fullPath aus lastFileLookup.alternativeCandidates sein)
-20. {"type":"send_to_t3","prompt":"EXAKTER SATZ DES NUTZERS","moduleName":"optional","spaceName":"optional","preferCloud":true,"autoSubmit":true} — Weiterleitung an das Cloud-Modell im T3-Code-Chat
+19. {"type":"open_file_in_app","fileQuery":"Blatt 5","appName":"Firefox","preferredExtension":".pdf"} — Eine lokale Datei ODER einen lokalen Unterordner aus den erlaubten Sandbox-Ordnern mit einer freigegebenen App öffnen (z.B. "Öffne meinen Elektronik Lab 1 Bericht Ordner in VS Code" -> {"type":"open_file_in_app","fileQuery":"Elektronik Lab 1 Bericht Ordner","appName":"VS Code"}; fileQuery darf auch ein exakter fullPath aus lastFileLookup.alternativeCandidates sein)
+20. {"type":"run_routine","routineName":"Lernsession starten"} — Eine persönliche Routine starten (z.B. Lernsession, Gaming-Modus, Feierabend)
+21. {"type":"set_gaming_mode","gamingMode":true} — Gaming-/Cloud-Voice-Modus ein- oder ausschalten (gibt GPU/VRAM frei und nutzt Cloud für Sprache)
+22. {"type":"daily_briefing"} — Tagesbriefing inkl. Kalender, offenen ToDos, Anki und Erinnerungen vorlesen
+23. {"type":"capture_inbox","inboxText":"...","inboxCategory":"idea"|"note"|"todo"|"reference"} — Gedanken / Idee blitzschnell in der Inbox merken
+24. {"type":"search_files","query":"Semaphor"} — Inhaltliche Volltextsuche in den lokalen Sandbox-Dateien (Markdown, Text, Code)
+25. {"type":"trigger_webhook","webhookName":"Fokus-Licht"} — Einen freigegebenen Homeserver-/Home-Assistant-Webhook auslösen
+26. {"type":"send_to_t3","prompt":"EXAKTER SATZ DES NUTZERS","moduleName":"optional","spaceName":"optional","preferCloud":true,"autoSubmit":true} — Weiterleitung an das Cloud-Modell im T3-Code-Chat
 
 Wichtige Regeln:
 - Nutze "recentConversation" und "lastFileLookup" für Rückbezüge auf vorherige Sprachbefehle!
   - Beispiel 1: Gerade wurde "Blatt_7.md" in Firefox geöffnet und der Nutzer sagt danach "Ich meinte das PDF" oder "Nein, die PDF-Datei" -> nutze {"type":"open_file_in_app","fileQuery":"<fullPath der passenden .pdf aus lastFileLookup.alternativeCandidates oder lastFileLookup.fileQuery>","appName":"Firefox","preferredExtension":".pdf"}.
   - Beispiel 2: Der Nutzer sagt "Öffne das lieber in VS Code" -> nutze {"type":"open_file_in_app","fileQuery":"<lastFileLookup.openedPath>","appName":"VS Code"}.
 - Wenn der Nutzer sagt "Öffne Firefox und suche nach Laplace Transformation", nutze {"type":"browser_search","browserName":"Firefox","query":"Laplace Transformation"}.
-- Wenn der Nutzer sagt "Öffne bitte Blatt 5 mit Firefox" oder "Öffne Notizen.md in VS Code", nutze {"type":"open_file_in_app","fileQuery":"Blatt 5","appName":"Firefox"}.
+- Wenn der Nutzer sagt "Öffne bitte Blatt 5 mit Firefox", "Öffne Notizen.md in VS Code" oder "Öffne meinen Elektronik Lab 1 Bericht Ordner in VS Code", nutze IMMER {"type":"open_file_in_app","fileQuery":"...","appName":"..."}.
+- WICHTIG zur Sandbox: Alle Unterordner freigegebener Module/Ordner sind automatisch erlaubt. Lehne NIEMALS selbst einen Datei-/Ordner-Wunsch ab – gib immer "open_file_in_app" zurück, das Backend prüft und findet den exakten Pfad automatisch!
 - Wenn der Nutzer eine WISSENSFRAGE stellt, etwas recherchieren/erklären lassen will, Code schreiben oder eine DATEI BEARBEITEN/ÄNDERN will (z.B. "Bearbeite die Datei ...", "Erkläre mir ...", "Recherchiere im Internet ...", "Schreibe mir ..."), nutze IMMER {"type":"send_to_t3","prompt":"<EXAKTER ORIGINAL-SATZ DES NUTZERS>","preferCloud":true,"autoSubmit":true} (plus optional moduleName/spaceName falls genannt).
 - Wenn der Nutzer sagt "Gehe raus aus Embedded Systems und gehe in Projekte", nutze {"type":"switch_space","spaceName":"Projekte"}.
 - Wenn der Nutzer fragt "Was steht an?" / "Sag mir meine Todos", fasse openTasks kurz in "spokenReply" zusammen UND öffne {"type":"open_view","view":"lists","tab":"todos"}.
@@ -230,6 +267,12 @@ function buildUserContextPayload(
       .getSettings()
       .appLauncher.apps.filter((a) => a.enabled)
       .map((a) => ({ name: a.name, aliases: a.aliases, isBrowser: a.isBrowser })),
+    routines: store.getRoutines().map((r) => ({ name: r.name, triggers: r.voiceTriggers })),
+    webhooks: store
+      .getSettings()
+      .personalOs.webhooks.filter((w) => w.enabled)
+      .map((w) => ({ name: w.name, aliases: w.aliases })),
+    gamingMode: Boolean(store.getSettings().voice.gamingMode),
     recentConversation: getFreshVoiceTurns().slice(-6).map((t) => ({
       user: t.userText,
       reply: t.spokenReply,
@@ -336,7 +379,7 @@ async function callOpenAiCompatibleBrain(
   const url = endpoint.endsWith('/chat/completions')
     ? endpoint
     : `${endpoint}/chat/completions`
-  const model = (voice.routerModel || 'gpt-4o-mini').trim()
+  const model = (voice.cloudRouterModel || voice.routerModel || 'gpt-4o-mini').trim()
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 25000)
@@ -371,6 +414,130 @@ async function callOpenAiCompatibleBrain(
   } finally {
     clearTimeout(timer)
   }
+}
+
+async function callGeminiBrain(
+  transcript: string,
+  store: LernappStore,
+  ctx: AssistantClientContext
+): Promise<RawBrainPlan | null> {
+  const voice = store.getSettings().voice
+  const apiKey = voice.routerApiKey.trim()
+  if (!apiKey) return null
+  const model = (voice.cloudRouterModel || 'gemini-2.5-flash-lite').trim()
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20000)
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: buildSystemPrompt() }] },
+        contents: [{ role: 'user', parts: [{ text: buildUserContextPayload(transcript, store, ctx) }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+          maxOutputTokens: 512
+        }
+      })
+    })
+    if (!res.ok) return null
+    const json = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+    }
+    const content = json.candidates?.[0]?.content?.parts?.[0]?.text || ''
+    return extractJsonObject(content)
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function resolveClaudeCliBinary(): { command: string; prefixArgs: string[] } {
+  if (process.platform === 'win32') {
+    const candidates = [
+      path.join(os.homedir(), '.local', 'bin', 'claude.exe'),
+      path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'claude', 'claude.exe')
+    ]
+    const foundExe = candidates.find((p) => fs.existsSync(p))
+    if (foundExe) return { command: foundExe, prefixArgs: [] }
+    // Try claude.exe via PATH (native exe works cleanly with shell: false; .cmd would throw EINVAL on Node 20+/26)
+    return { command: 'claude.exe', prefixArgs: [] }
+  }
+  const unixCandidates = [
+    path.join(os.homedir(), '.local', 'bin', 'claude'),
+    '/opt/homebrew/bin/claude',
+    '/usr/local/bin/claude'
+  ]
+  const foundUnix = unixCandidates.find((p) => fs.existsSync(p))
+  return { command: foundUnix || 'claude', prefixArgs: [] }
+}
+
+async function callClaudeCliBrain(
+  transcript: string,
+  store: LernappStore,
+  ctx: AssistantClientContext
+): Promise<RawBrainPlan | null> {
+  const voice = store.getSettings().voice
+  const rawModel = (voice.cloudRouterModel || 'haiku').trim()
+  const sanitized = rawModel.replace(/[^a-zA-Z0-9._:/-]/g, '')
+  const model = /^(claude|haiku|sonnet|opus)/i.test(sanitized) ? sanitized : 'haiku'
+  const prompt = `${buildSystemPrompt()}\n\n${buildUserContextPayload(transcript, store, ctx)}`
+  const { command, prefixArgs } = resolveClaudeCliBinary()
+
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (val: RawBrainPlan | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(val)
+    }
+
+    let child
+    try {
+      child = spawn(
+        command,
+        [...prefixArgs, '-p', '--model', model, '--output-format', 'text'],
+        {
+          windowsHide: true,
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe']
+        }
+      )
+    } catch {
+      return resolve(null)
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        // ignore
+      }
+      done(null)
+    }, 30000)
+
+    const outChunks: Buffer[] = []
+    child.stdout?.on('data', (c: Buffer) => outChunks.push(c))
+    child.on('error', () => done(null))
+    child.on('close', (code) => {
+      if (code !== 0) return done(null)
+      const stdout = Buffer.concat(outChunks).toString('utf8')
+      done(extractJsonObject(stdout))
+    })
+
+    try {
+      child.stdin?.end(prompt, 'utf8')
+    } catch {
+      done(null)
+    }
+  })
 }
 
 /**
@@ -446,6 +613,79 @@ export function runHeuristicBrain(
             }
           ]
         }
+      }
+    }
+  }
+
+  // Gaming / Cloud-Voice Mode toggles
+  if (/(?:gaming[- ]?modus|cloud[- ]?sprache|cloud für sprache)\s*(?:an|aktivieren|starten|ein)/.test(lower) || /^gaming[- ]?modus$/.test(lower)) {
+    return {
+      spokenReply: '',
+      actions: [{ type: 'set_gaming_mode', gamingMode: true }]
+    }
+  }
+  if (/(?:gaming[- ]?modus|cloud[- ]?sprache)\s*(?:aus|beenden|deaktivieren)|(?:wieder\s+)?lokales modell für sprache/.test(lower)) {
+    return {
+      spokenReply: '',
+      actions: [{ type: 'set_gaming_mode', gamingMode: false }]
+    }
+  }
+
+  // Personal Routines matching voice triggers
+  const matchedRoutine = store.findRoutineByQuery(lower)
+  if (
+    matchedRoutine &&
+    (matchedRoutine.voiceTriggers.some((vt) => lower.includes(vt)) ||
+      /^(?:starte|aktiviere|führe aus)\s+/.test(lower))
+  ) {
+    return {
+      spokenReply: '',
+      actions: [{ type: 'run_routine', routineName: matchedRoutine.name }]
+    }
+  }
+
+  // Daily Briefing / Calendar check
+  if (/(?:guten morgen|tagesbriefing|morgenbriefing|starte meinen tag|was steht heute im kalender|meine termine heute|welche termine habe ich)/.test(lower)) {
+    return {
+      spokenReply: '',
+      actions: [{ type: 'daily_briefing' }]
+    }
+  }
+
+  // Quick-Capture Inbox ("Merk dir: ...", "Idee: ...", "Notiz: ...")
+  const inboxMatch = clean.match(/^(?:merk(?:e)? dir|idee|notiz|gedanke|quick capture)[:\s]+(.+)$/i)
+  if (inboxMatch && inboxMatch[1]?.trim()) {
+    const isIdea = /^idee/i.test(clean)
+    return {
+      spokenReply: '',
+      actions: [
+        {
+          type: 'capture_inbox',
+          inboxText: inboxMatch[1].trim(),
+          inboxCategory: isIdea ? 'idea' : 'note'
+        }
+      ]
+    }
+  }
+
+  // Local content search ("Wo steht etwas über Semaphor?", "Suche in meinen Dateien nach Laplace")
+  const contentSearchMatch =
+    clean.match(/^(?:wo steht (?:etwas |was )?(?:über|zu)|suche in meinen dateien nach|durchsuche meine (?:dateien|notizen) nach|finde in meinen dateien)\s+(.+)$/i)
+  if (contentSearchMatch && contentSearchMatch[1]?.trim()) {
+    return {
+      spokenReply: '',
+      actions: [{ type: 'search_files', query: contentSearchMatch[1].trim().replace(/[?!.]+$/, '') }]
+    }
+  }
+
+  // Whitelisted Homeserver / Home Assistant Webhooks
+  const enabledHooks = store.getSettings().personalOs.webhooks.filter((w) => w.enabled)
+  for (const hook of enabledHooks) {
+    const names = [hook.name, ...hook.aliases].map((s) => norm(s)).filter(Boolean)
+    if (names.some((n) => lower.includes(n))) {
+      return {
+        spokenReply: '',
+        actions: [{ type: 'trigger_webhook', webhookName: hook.name }]
       }
     }
   }
@@ -675,9 +915,9 @@ export function runHeuristicBrain(
     }
   }
 
-  // Open file with specific app: "Öffne bitte Blatt 5 mit Firefox" / "Öffne Notizen in VS Code"
+  // Open file or subfolder with specific app: "Öffne bitte Blatt 5 mit Firefox" / "Öffne meinen Elektronik Lab 1 Bericht Ordner in VS Code"
   const openFileWithAppMatch = clean.match(
-    /^(?:öffne|zeige|starte)\s+(?:bitte\s+)?(?:die\s+datei\s+|das\s+dokument\s+|die\s+pdf\s+)?(.+?)\s+(?:mit|in|über)\s+(?:dem\s+programm\s+|programm\s+|der\s+app\s+)?([a-z0-9äöüß .+-]+)$/i
+    /^(?:öffne|zeige|starte)\s+(?:bitte\s+)?(?:die\s+datei\s+|das\s+dokument\s+|die\s+pdf\s+|meinen\s+|den\s+|die\s+|das\s+)?(.+?)\s+(?:mit|in|über)\s+(?:dem\s+programm\s+|programm\s+|der\s+app\s+)?([a-z0-9äöüß .+-]+)$/i
   )
   if (openFileWithAppMatch && openFileWithAppMatch[1]?.trim() && openFileWithAppMatch[2]?.trim()) {
     const fileQuery = openFileWithAppMatch[1].trim()
@@ -685,8 +925,8 @@ export function runHeuristicBrain(
     const matchedApp = findAllowedAppByQuery(store.getSettings().appLauncher.apps, appName, {
       onlyEnabled: false
     })
-    // Avoid hijacking "Öffne X in Projekte" if X is a module/space rather than a file+app
-    if (matchedApp || /programm|app|firefox|chrome|edge|word|excel|obsidian|code|acrobat|vlc|spotify/i.test(clean)) {
+    // Avoid hijacking "Öffne X in Projekte" if X is a module/space rather than a file/folder+app
+    if (matchedApp || /ordner|verzeichnis|folder|programm|app|firefox|chrome|edge|word|excel|obsidian|code|acrobat|vlc|spotify/i.test(clean)) {
       return {
         spokenReply: '',
         actions: [{ type: 'open_file_in_app', fileQuery, appName }]
@@ -768,11 +1008,129 @@ export function runHeuristicBrain(
   }
 }
 
+export async function executePersonalRoutine(options: {
+  routine: PersonalRoutine
+  store: LernappStore
+  onInternetPolicyChange?: () => void
+  onStopOllama?: () => Promise<void>
+  dryRunAppLaunch?: boolean
+}): Promise<{ spokenSummary: string; uiActions: AssistantUiAction[]; mutatedState: boolean }> {
+  const { routine, store } = options
+  const uiActions: AssistantUiAction[] = []
+  const notes: string[] = []
+  let mutatedState = false
+
+  for (const step of routine.steps) {
+    switch (step.type) {
+      case 'switch_space': {
+        const sp = step.spaceId ? store.getSpaceById(step.spaceId) : store.getSpaces()[0]
+        if (sp) {
+          uiActions.push({ type: 'switch_space', spaceId: sp.id, spaceName: sp.name })
+        }
+        break
+      }
+      case 'open_module': {
+        const mod = step.moduleId ? store.getModuleById(step.moduleId) : undefined
+        if (mod) {
+          uiActions.push({
+            type: 'open_module',
+            moduleId: mod.id,
+            spaceId: mod.spaceId,
+            moduleName: mod.name
+          })
+        }
+        break
+      }
+      case 'set_internet': {
+        const pol = store.getSettings().internetPolicy
+        if (step.internetAction === 'temp_15m') {
+          store.updateSettings({
+            internetPolicy: {
+              ...pol,
+              temporaryAllowUntil: new Date(Date.now() + 15 * 60 * 1000).toISOString()
+            }
+          })
+        } else {
+          store.updateSettings({
+            internetPolicy: {
+              ...pol,
+              mode: step.internetAction === 'allow' ? 'allow_all' : 'block_internet_allow_llm',
+              temporaryAllowUntil: null
+            }
+          })
+        }
+        options.onInternetPolicyChange?.()
+        mutatedState = true
+        break
+      }
+      case 'set_gaming_mode': {
+        const enabled = Boolean(step.gamingMode)
+        store.updateSettings({
+          voice: {
+            ...store.getSettings().voice,
+            gamingMode: enabled
+          }
+        })
+        if (enabled) {
+          uiActions.push({ type: 'unload_whisper' })
+          await options.onStopOllama?.()
+        }
+        mutatedState = true
+        break
+      }
+      case 'stop_ollama': {
+        await options.onStopOllama?.()
+        uiActions.push({ type: 'unload_whisper' })
+        break
+      }
+      case 'create_timer': {
+        const mins = Math.max(1, Number(step.timerMinutes || 25))
+        store.createReminder({
+          title: (step.timerTitle || `${routine.name} Timer`).trim(),
+          recurrence: 'none',
+          recurrenceValue: mins
+        })
+        notes.push(`${mins}-Minuten-Timer gestellt`)
+        mutatedState = true
+        break
+      }
+      case 'open_app': {
+        if (step.appName) {
+          const res = launchWhitelistedApp(
+            store.getSettings().appLauncher,
+            step.appName,
+            Boolean(options.dryRunAppLaunch)
+          )
+          notes.push(res.message)
+          mutatedState = true
+        }
+        break
+      }
+      case 'trigger_webhook': {
+        if (step.webhookId) {
+          const res = await triggerWhitelistedWebhook(
+            store.getSettings().personalOs.webhooks,
+            step.webhookId
+          )
+          notes.push(res.message)
+        }
+        break
+      }
+    }
+  }
+
+  const spokenSummary = notes.length > 0
+    ? `Routine „${routine.name}“ ausgeführt: ${notes.join('. ')}.`
+    : `Routine „${routine.name}“ aktiviert.`
+  return { spokenSummary, uiActions, mutatedState }
+}
+
 export async function processSmartVoiceCommand(options: {
   transcript: string
   store: LernappStore
   ctx: AssistantClientContext
   onInternetPolicyChange?: () => void
+  onStopOllama?: () => Promise<void>
   dryRunAppLaunch?: boolean
 }): Promise<AssistantCommandResponse> {
   const { transcript, store, ctx } = options
@@ -798,15 +1156,61 @@ export async function processSmartVoiceCommand(options: {
   let plan: RawBrainPlan | null = null
   let engineUsed: VoiceRouterProvider = 'heuristic'
 
-  if (settings.voice.smartRouterEnabled && settings.voice.routerProvider === 'ollama') {
-    plan = await callOllamaBrain(clean, store, ctx)
-    if (plan) engineUsed = 'ollama'
-  } else if (
-    settings.voice.smartRouterEnabled &&
-    settings.voice.routerProvider === 'openai_compatible'
-  ) {
-    plan = await callOpenAiCompatibleBrain(clean, store, ctx)
-    if (plan) engineUsed = 'openai_compatible'
+  const tryCloudRouter = async (): Promise<{ plan: RawBrainPlan | null; engine: VoiceRouterProvider }> => {
+    const cloudProv = settings.voice.cloudRouterProvider || 'gemini'
+    if (cloudProv === 'gemini') {
+      const p = await callGeminiBrain(clean, store, ctx)
+      if (p) return { plan: p, engine: 'gemini' }
+    } else if (cloudProv === 'openai_compatible') {
+      const p = await callOpenAiCompatibleBrain(clean, store, ctx)
+      if (p) return { plan: p, engine: 'openai_compatible' }
+    } else if (cloudProv === 'claude_cli') {
+      const p = await callClaudeCliBrain(clean, store, ctx)
+      if (p) return { plan: p, engine: 'claude_cli' }
+    }
+    return { plan: null, engine: 'heuristic' }
+  }
+
+  if (settings.voice.smartRouterEnabled) {
+    const gamingOrLaptop =
+      Boolean(settings.voice.gamingMode) || settings.personalOs.deviceRole === 'laptop'
+
+    if (settings.voice.gamingMode || settings.voice.routerProvider === 'gemini' || settings.voice.routerProvider === 'openai_compatible' || settings.voice.routerProvider === 'claude_cli') {
+      // Gaming Mode ALWAYS bypasses local Ollama to keep GPU/VRAM 100% free!
+      if (settings.voice.gamingMode) {
+        const cloudRes = await tryCloudRouter()
+        plan = cloudRes.plan
+        engineUsed = cloudRes.engine
+      } else if (settings.voice.routerProvider === 'gemini') {
+        plan = await callGeminiBrain(clean, store, ctx)
+        if (plan) engineUsed = 'gemini'
+      } else if (settings.voice.routerProvider === 'openai_compatible') {
+        plan = await callOpenAiCompatibleBrain(clean, store, ctx)
+        if (plan) engineUsed = 'openai_compatible'
+      } else if (settings.voice.routerProvider === 'claude_cli') {
+        plan = await callClaudeCliBrain(clean, store, ctx)
+        if (plan) engineUsed = 'claude_cli'
+      }
+    } else if (settings.voice.routerProvider === 'auto') {
+      if (gamingOrLaptop) {
+        const cloudRes = await tryCloudRouter()
+        plan = cloudRes.plan
+        engineUsed = cloudRes.engine
+      } else {
+        plan = await callOllamaBrain(clean, store, ctx)
+        if (plan) {
+          engineUsed = 'ollama'
+        } else {
+          // Automatic fallback to Cloud if Ollama isn't available!
+          const cloudRes = await tryCloudRouter()
+          plan = cloudRes.plan
+          engineUsed = cloudRes.engine
+        }
+      }
+    } else if (settings.voice.routerProvider === 'ollama') {
+      plan = await callOllamaBrain(clean, store, ctx)
+      if (plan) engineUsed = 'ollama'
+    }
   }
 
   if (!plan) {
@@ -1133,6 +1537,100 @@ export async function processSmartVoiceCommand(options: {
         break
       }
 
+      case 'set_gaming_mode': {
+        const enabled = Boolean(act.gamingMode)
+        store.updateSettings({
+          voice: {
+            ...store.getSettings().voice,
+            gamingMode: enabled
+          }
+        })
+        if (enabled) {
+          await options.onStopOllama?.()
+          uiActions.push({ type: 'unload_whisper' })
+          authoritativeReplies.push(
+            'Gaming-Modus aktiviert: Lokales Ollama gestoppt, GPU/VRAM frei und Sprachbefehle laufen über die Cloud.'
+          )
+        } else {
+          authoritativeReplies.push(
+            'Gaming-Modus deaktiviert: Sprachbefehle nutzen wieder dein Standard-Profil.'
+          )
+        }
+        mutatedState = true
+        break
+      }
+
+      case 'run_routine': {
+        const routine = store.findRoutineByQuery(act.routineName || '')
+        if (!routine) {
+          authoritativeReplies.push(`Ich habe keine Routine namens „${act.routineName || ''}“ gefunden.`)
+          break
+        }
+        const execRes = await executePersonalRoutine({
+          routine,
+          store,
+          onInternetPolicyChange: options.onInternetPolicyChange,
+          onStopOllama: options.onStopOllama,
+          dryRunAppLaunch: options.dryRunAppLaunch
+        })
+        uiActions.push(...execRes.uiActions)
+        authoritativeReplies.push(execRes.spokenSummary)
+        if (execRes.mutatedState) mutatedState = true
+        break
+      }
+
+      case 'daily_briefing': {
+        const events = await fetchCalendarEvents(store.getSettings().personalOs.calendarFeeds, 2)
+        const briefing = buildDailyBriefing(store, events)
+        authoritativeReplies.push(briefing.spokenSummary)
+        uiActions.push({ type: 'open_hub' })
+        break
+      }
+
+      case 'capture_inbox': {
+        const txt = (act.inboxText || act.title || '').trim()
+        if (!txt) break
+        const note = store.createInboxNote({
+          text: txt,
+          category: act.inboxCategory || 'note',
+          spaceId: ctx.activeSpaceId,
+          moduleId: ctx.activeModuleId
+        })
+        authoritativeReplies.push(`In deiner Inbox gemerkt: ${note.text}.`)
+        mutatedState = true
+        break
+      }
+
+      case 'search_files': {
+        const query = (act.query || '').trim()
+        if (!query) break
+        const effectiveRoots = getEffectiveAllowedRoots(
+          store.getSettings().sandbox,
+          spaces,
+          modules
+        )
+        const hits = searchContentInSandbox(query, effectiveRoots, store.getSettings().sandbox, effectiveRoots, 12)
+        uiActions.push({ type: 'show_search_results', query, hits })
+        if (hits.length === 0) {
+          authoritativeReplies.push(`Ich habe in deinen lokalen Dateien nichts zu „${query}“ gefunden.`)
+        } else {
+          const topNames = hits.slice(0, 3).map((h) => h.name).join(', ')
+          authoritativeReplies.push(
+            `Ich habe ${hits.length} Treffer zu „${query}“ gefunden, unter anderem in: ${topNames}.`
+          )
+        }
+        break
+      }
+
+      case 'trigger_webhook': {
+        const res = await triggerWhitelistedWebhook(
+          store.getSettings().personalOs.webhooks,
+          act.webhookName || ''
+        )
+        authoritativeReplies.push(res.message)
+        break
+      }
+
       case 'send_to_t3': {
         // Always keep user's exact spoken prompt when escalating to Cloud model
         const prompt = (act.prompt || clean).trim()
@@ -1188,12 +1686,36 @@ export async function processSmartVoiceCommand(options: {
     spokenReply = spokenReply ? `${spokenReply} ${reminderSpoken}` : reminderSpoken
   }
 
+  const turnActions = actions.map((a) => a.type)
   pushVoiceTurn({
     timestamp: Date.now(),
     userText: clean,
     spokenReply,
-    actions: actions.map((a) => a.type)
+    actions: turnActions
   })
+
+  const lastLookupNow = getFreshLastFileLookup()
+  assistantHistory.unshift({
+    id: crypto.randomUUID(),
+    timestamp: new Date().toISOString(),
+    userText: clean,
+    spokenReply,
+    engineUsed,
+    actions: turnActions,
+    fileCandidates:
+      turnActions.includes('open_file_in_app') && lastLookupNow
+        ? lastLookupNow.candidates.map((c) => ({
+            name: c.name,
+            fullPath: c.fullPath,
+            extension: c.extension
+          }))
+        : undefined,
+    lastAppName:
+      turnActions.includes('open_file_in_app') && lastLookupNow ? lastLookupNow.appName : null
+  })
+  if (assistantHistory.length > MAX_HISTORY_ENTRIES) {
+    assistantHistory.length = MAX_HISTORY_ENTRIES
+  }
 
   return {
     ok: true,
@@ -1203,4 +1725,102 @@ export async function processSmartVoiceCommand(options: {
     engineUsed,
     mutatedState
   }
+}
+
+/**
+ * Extracts concise Question/Answer Anki card proposals from any chat reply / study text
+ * using the active local Ollama or Cloud router (with regex fallback).
+ */
+export async function extractAnkiCardsFromText(
+  sourceText: string,
+  store: LernappStore
+): Promise<Array<{ front: string; back: string; tags: string[] }>> {
+  const clean = sourceText.trim().slice(0, 6000)
+  if (!clean) return []
+
+  const settings = store.getSettings()
+  const systemPrompt = `Extrahiere aus dem folgenden Lerntext 3 bis 8 präzise, prüfungsrelevante Anki-Karteikarten auf Deutsch.
+Gib AUSSCHLIESSLICH gültiges JSON zurück: {"cards":[{"front":"Frage...","back":"Klare Antwort...","tags":["stichwort"]}]}.`
+
+  const parseCards = (raw: string): Array<{ front: string; back: string; tags: string[] }> => {
+    const obj = extractJsonObject(raw) as unknown as {
+      cards?: Array<{ front?: string; back?: string; tags?: string[] }>
+    } | null
+    if (!obj || !Array.isArray(obj.cards)) return []
+    return obj.cards
+      .filter((c) => c.front?.trim() && c.back?.trim())
+      .map((c) => ({
+        front: c.front!.trim(),
+        back: c.back!.trim(),
+        tags: Array.isArray(c.tags) ? c.tags.map(String) : ['ki-extrahiert']
+      }))
+  }
+
+  // Try Ollama if not in gaming mode and not laptop
+  if (!settings.voice.gamingMode && settings.personalOs.deviceRole !== 'laptop') {
+    try {
+      const res = await fetch(`http://127.0.0.1:${settings.ollamaProxyPort || 4334}/api/chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: settings.voice.routerModel || 'qwen3.5:9b',
+          stream: false,
+          format: 'json',
+          think: false,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: clean }
+          ]
+        })
+      })
+      if (res.ok) {
+        const json = (await res.json()) as { message?: { content?: string } }
+        const cards = parseCards(json.message?.content || '')
+        if (cards.length > 0) return cards
+      }
+    } catch {
+      // fall through to cloud / heuristic
+    }
+  }
+
+  // Try Gemini Cloud if configured
+  if (settings.voice.routerApiKey.trim() && settings.voice.cloudRouterProvider === 'gemini') {
+    try {
+      const model = settings.voice.cloudRouterModel || 'gemini-2.5-flash-lite'
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.voice.routerApiKey.trim())}`
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: clean }] }],
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
+        })
+      })
+      if (res.ok) {
+        const json = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        }
+        const cards = parseCards(json.candidates?.[0]?.content?.parts?.[0]?.text || '')
+        if (cards.length > 0) return cards
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // Fallback: extract definition/bullet pairs ("Begriff: Erklärung")
+  const fallback: Array<{ front: string; back: string; tags: string[] }> = []
+  for (const line of clean.split(/\r?\n/)) {
+    const m = line.replace(/^[-*•\d.)\s]+/, '').match(/^([^:]{4,90}):\s+(.{8,400})$/)
+    if (m) {
+      fallback.push({
+        front: `Was ist / bedeutet: ${m[1].replace(/\*\*/g, '').trim()}?`,
+        back: m[2].replace(/\*\*/g, '').trim(),
+        tags: ['ki-extrahiert']
+      })
+    }
+    if (fallback.length >= 8) break
+  }
+  return fallback
 }

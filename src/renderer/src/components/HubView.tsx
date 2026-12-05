@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import {
   ArrowRight,
   BellRing,
+  Calendar,
   Clock,
   Database,
   FolderOpen,
@@ -10,15 +11,19 @@ import {
   Mic,
   MicOff,
   Pencil,
+  Play,
   Plus,
   Send,
   Sparkles,
-  Volume2
+  Volume2,
+  Zap
 } from 'lucide-react'
 import type {
   AnkiCard,
   CustomList,
+  DailyBriefingData,
   LearningModule,
+  PersonalRoutine,
   Reminder,
   StudyTask,
   T3ThreadSummary,
@@ -34,6 +39,8 @@ interface Props {
   tasks: StudyTask[]
   lists: CustomList[]
   dueReminders: Reminder[]
+  routines: PersonalRoutine[]
+  briefing: DailyBriefingData | null
   threads: T3ThreadSummary[]
   cards: AnkiCard[]
   voiceSettings: VoiceSettings
@@ -42,7 +49,9 @@ interface Props {
   liveTranscript: string
   voiceFeedback: string | null
   onSelectSpace: (spaceId: string) => void
-  onOpenLists: (tab?: 'todos' | 'lists' | 'reminders') => void
+  onOpenLists: (tab?: 'todos' | 'lists' | 'reminders' | 'inbox' | 'routines') => void
+  onRunRoutine: (routineId: string) => void
+  onSpeakBriefing: () => void
   onAddSpace: () => void
   onEditSpace: (space: WorkspaceSpace) => void
   onSelectThread: (thread: T3ThreadSummary) => void
@@ -58,6 +67,8 @@ export const HubView: React.FC<Props> = ({
   tasks,
   lists,
   dueReminders,
+  routines,
+  briefing,
   threads,
   cards,
   voiceSettings,
@@ -67,6 +78,8 @@ export const HubView: React.FC<Props> = ({
   voiceFeedback,
   onSelectSpace,
   onOpenLists,
+  onRunRoutine,
+  onSpeakBriefing,
   onAddSpace,
   onEditSpace,
   onSelectThread,
@@ -188,6 +201,82 @@ export const HubView: React.FC<Props> = ({
             <span className="text-[11px] text-amber-300 shrink-0">Öffnen →</span>
           </button>
         )}
+      </div>
+
+      {/* Daily Briefing + Quick Routines */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 rounded-2xl bg-[#1d242e] border border-[#2a3441] p-4 flex flex-col justify-between gap-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-300">
+                <Calendar className="h-3.5 w-3.5" />
+                <span>{briefing?.greeting || 'Tagesbriefing'}</span>
+              </div>
+              <p className="mt-1 text-xs text-slate-300 leading-relaxed">
+                {briefing?.spokenSummary ||
+                  'Klicke auf Vorlesen oder sag „Guten Morgen“ für dein kompaktes Tagesbriefing inkl. Kalender, ToDos & Anki.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onSpeakBriefing}
+              className="flex items-center gap-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 px-3 py-1.5 text-xs font-medium text-sky-200 shrink-0"
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              Vorlesen
+            </button>
+          </div>
+          {briefing && briefing.todayEvents.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-2 border-t border-[#283342]">
+              {briefing.todayEvents.slice(0, 4).map((ev) => (
+                <span
+                  key={ev.id}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#161b22] border border-[#2a3441] px-2.5 py-1 text-[11px] text-slate-200"
+                >
+                  <span className="h-2 w-2 rounded-full" style={{ backgroundColor: ev.color }} />
+                  {!ev.allDay && (
+                    <span className="text-slate-400">
+                      {new Date(ev.startAt).toLocaleTimeString('de-DE', {
+                        hour: '2-digit',
+                        minute: '2-digit'
+                      })}
+                    </span>
+                  )}
+                  <span>{ev.title}</span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-4 space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-white flex items-center gap-1.5">
+              <Zap className="h-3.5 w-3.5 text-amber-400" />
+              Schnell-Routinen
+            </span>
+            <button
+              type="button"
+              onClick={() => onOpenLists('routines')}
+              className="text-[11px] text-slate-400 hover:text-sky-300"
+            >
+              Verwalten
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            {routines.slice(0, 3).map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => onRunRoutine(r.id)}
+                className="w-full flex items-center justify-between rounded-xl bg-[#161b22] hover:bg-[#232c38] border border-[#2a3441] px-3 py-2 text-xs text-slate-200 transition-colors"
+              >
+                <span className="truncate font-medium">{r.name}</span>
+                <Play className="h-3 w-3 text-sky-400 shrink-0" />
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       {/* Quick Organization Strip: Global ToDos, Custom Lists, Timers */}

@@ -29,7 +29,14 @@ import {
   launchFileInWhitelistedApp,
   launchWhitelistedApp
 } from '../src/main/appLauncher.ts'
-import { processSmartVoiceCommand, resetVoiceMemory } from '../src/main/voiceBrain.ts'
+import { parseIcsEvents } from '../src/main/calendar.ts'
+import { buildDailyBriefing, searchContentInSandbox } from '../src/main/localSearch.ts'
+import {
+  extractAnkiCardsFromText,
+  getAssistantHistory,
+  processSmartVoiceCommand,
+  resetVoiceMemory
+} from '../src/main/voiceBrain.ts'
 import { parseVoiceCommand } from '../src/renderer/src/utils/voiceCommands.ts'
 import type { InternetPolicy } from '../src/shared/types.ts'
 
@@ -872,5 +879,165 @@ test('Short-term voice memory resolves follow-ups ("Ich meinte das PDF", "Öffne
   } finally {
     resetVoiceMemory()
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Personal OS: device-profile isolates machine settings, iCal parser, sandbox content search, routines, inbox & Gaming/Cloud voice mode', async () => {
+  resetVoiceMemory()
+  const bootA = fs.mkdtempSync(path.join(os.tmpdir(), 'lernapp-pc-'))
+  const bootB = fs.mkdtempSync(path.join(os.tmpdir(), 'lernapp-mac-'))
+  const sharedNextcloud = fs.mkdtempSync(path.join(os.tmpdir(), 'lernapp-nc-'))
+
+  try {
+    // 1. Device-profile isolation: PC and MacBook share the SAME Nextcloud dataDir without overwriting deviceRole/gamingMode!
+    const pcStore = new LernappStore(bootA)
+    pcStore.updateStoragePaths({ dataDir: sharedNextcloud }, 'copy_existing')
+    pcStore.updateSettings({
+      personalOs: { ...pcStore.getSettings().personalOs, deviceName: 'RTX-PC', deviceRole: 'desktop_gpu' },
+      voice: { ...pcStore.getSettings().voice, routerProvider: 'ollama', gamingMode: false }
+    })
+    pcStore.createTask({ title: 'Synced Nextcloud Task' })
+
+    const macStore = new LernappStore(bootB)
+    macStore.updateStoragePaths({ dataDir: sharedNextcloud }, 'use_target')
+    macStore.updateSettings({
+      personalOs: { ...macStore.getSettings().personalOs, deviceName: 'MacBook', deviceRole: 'laptop' },
+      voice: { ...macStore.getSettings().voice, routerProvider: 'gemini', gamingMode: true }
+    })
+
+    // Re-open PC store -> MUST see the synced task from sharedNextcloud, yet KEEP its own RTX-PC device profile!
+    const pcReloaded = new LernappStore(bootA)
+    assert.equal(pcReloaded.getTasks().some((t) => t.title === 'Synced Nextcloud Task'), true)
+    assert.equal(pcReloaded.getSettings().personalOs.deviceName, 'RTX-PC')
+    assert.equal(pcReloaded.getSettings().personalOs.deviceRole, 'desktop_gpu')
+    assert.equal(pcReloaded.getSettings().voice.gamingMode, false)
+
+    // 2. iCal (.ics) parser + recurring weekly events
+    const now = new Date()
+    const yyyy = now.getFullYear()
+    const mm = String(now.getMonth() + 1).padStart(2, '0')
+    const dd = String(now.getDate()).padStart(2, '0')
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:evt-1',
+      `DTSTART:${yyyy}${mm}${dd}T100000`,
+      `DTEND:${yyyy}${mm}${dd}T113000`,
+      'SUMMARY:Vorlesung Betriebssysteme',
+      'LOCATION:HS 00-026',
+      'END:VEVENT',
+      'END:VCALENDAR'
+    ].join('\r\n')
+    const dayStart = new Date(yyyy, now.getMonth(), now.getDate(), 0, 0, 0)
+    const dayEnd = new Date(yyyy, now.getMonth(), now.getDate(), 23, 59, 59)
+    const events = parseIcsEvents(ics, { id: 'f1', name: 'Uni', color: '#38bdf8' }, dayStart, dayEnd)
+    assert.equal(events.length, 1)
+    assert.equal(events[0].title, 'Vorlesung Betriebssysteme')
+
+    // Daily briefing includes calendar event + open task
+    const briefing = buildDailyBriefing(pcReloaded, events)
+    assert.match(briefing.spokenSummary, /Vorlesung Betriebssysteme/)
+    assert.match(briefing.spokenSummary, /Synced Nextcloud Task/)
+
+    // 3. Local Sandbox full-text content search
+    const noteFile = path.join(sharedNextcloud, 'Betriebssysteme_Notizen.md')
+    fs.writeFileSync(noteFile, '# Synchronisation\nEin Semaphor steuert den Zugriff auf geteilte Ressourcen.\n', 'utf8')
+    const hits = searchContentInSandbox(
+      'Semaphor',
+      [sharedNextcloud],
+      {
+        enabled: true,
+        allowedRoots: [sharedNextcloud],
+        blockOutsideAccess: true,
+        autoIncludeSpaceRoots: false,
+        installClaudeHook: false
+      },
+      [sharedNextcloud]
+    )
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].lineNumber, 2)
+    assert.match(hits[0].snippet, /Semaphor/)
+
+    // 4. Voice commands: Gaming mode (stops Ollama & unloads Whisper), Inbox capture, Routine, & History
+    pcReloaded.updateSettings({
+      voice: { ...pcReloaded.getSettings().voice, smartRouterEnabled: true, routerProvider: 'heuristic' }
+    })
+    let ollamaStopped = false
+    const gamingRes = await processSmartVoiceCommand({
+      transcript: 'Gaming Modus an',
+      store: pcReloaded,
+      ctx: { activeSpaceId: DEFAULT_LEARNING_SPACE_ID, activeModuleId: null, activeView: 'hub' },
+      onStopOllama: async () => {
+        ollamaStopped = true
+      }
+    })
+    assert.equal(ollamaStopped, true)
+    assert.equal(pcReloaded.getSettings().voice.gamingMode, true)
+    assert.equal(gamingRes.uiActions.some((a) => a.type === 'unload_whisper'), true)
+
+    const inboxRes = await processSmartVoiceCommand({
+      transcript: 'Merk dir: Homeserver Web-App für Handy bauen',
+      store: pcReloaded,
+      ctx: { activeSpaceId: DEFAULT_LEARNING_SPACE_ID, activeModuleId: null, activeView: 'hub' }
+    })
+    assert.equal(pcReloaded.getInbox().length, 1)
+    assert.match(inboxRes.spokenReply, /Homeserver Web-App/)
+    assert.ok(getAssistantHistory().length >= 2)
+
+    // 5. Fallback Anki extraction from study text
+    const extracted = await extractAnkiCardsFromText(
+      '- Semaphor: Synchronisationsprimitiv mit nicht-negativem Zähler.\n- Mutex: Binäre Sperre für wechselseitigen Ausschluss.',
+      pcReloaded
+    )
+    assert.equal(extracted.length, 2)
+
+    // 6. Subfolder opening inside an allowed parent folder ("Elektronik Lab 1 Bericht Ordner in VS Code")
+    const elektronikRoot = path.join(sharedNextcloud, 'Elektronik')
+    const lab1BerichtDir = path.join(elektronikRoot, 'Praktikum', 'Lab 1', 'Bericht')
+    fs.mkdirSync(lab1BerichtDir, { recursive: true })
+    fs.writeFileSync(path.join(lab1BerichtDir, 'bericht.tex'), '\\documentclass{article}', 'utf8')
+    pcReloaded.createModule({
+      spaceId: DEFAULT_LEARNING_SPACE_ID,
+      name: 'Elektronik',
+      folderPath: elektronikRoot
+    })
+    pcReloaded.updateSettings({
+      sandbox: {
+        enabled: true,
+        allowedRoots: [elektronikRoot],
+        blockOutsideAccess: true,
+        autoIncludeSpaceRoots: true,
+        installClaudeHook: false
+      },
+      appLauncher: {
+        enabled: true,
+        searchEngine: 'google',
+        allowOpenFilesInSandbox: true,
+        apps: [
+          {
+            id: 'app-vscode',
+            name: 'VS Code',
+            executablePath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+            aliases: ['vs code', 'vscode', 'code'],
+            category: 'editor',
+            enabled: true,
+            isBrowser: false,
+            detected: true
+          }
+        ]
+      }
+    })
+    const folderRes = await processSmartVoiceCommand({
+      transcript: 'Öffne meinen Elektronik Lab 1 Bericht Ordner in VS Code',
+      store: pcReloaded,
+      ctx: { activeSpaceId: DEFAULT_LEARNING_SPACE_ID, activeModuleId: null, activeView: 'hub' },
+      dryRunAppLaunch: true
+    })
+    assert.match(folderRes.spokenReply, /Ordner Bericht mit VS Code/i)
+  } finally {
+    resetVoiceMemory()
+    fs.rmSync(bootA, { recursive: true, force: true })
+    fs.rmSync(bootB, { recursive: true, force: true })
+    fs.rmSync(sharedNextcloud, { recursive: true, force: true })
   }
 })

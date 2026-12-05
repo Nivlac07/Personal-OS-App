@@ -8,11 +8,15 @@ import type {
   AppSettings,
   CustomList,
   CustomListItem,
+  InboxNote,
   LearningModule,
   ModuleFileNode,
+  PersonalOsConfig,
+  PersonalRoutine,
   Reminder,
   ReminderRecurrence,
   ReviewLogEntry,
+  RoutineStep,
   SandboxConfig,
   StoragePathsConfig,
   StudyTask,
@@ -43,8 +47,41 @@ export interface PersistedData {
   tasks: StudyTask[]
   lists: CustomList[]
   reminders: Reminder[]
+  routines: PersonalRoutine[]
+  inbox: InboxNote[]
   cards: AnkiCard[]
   reviewLogs: ReviewLogEntry[]
+}
+
+/**
+ * Machine-local profile stored in bootstrapDir/device-profile.json so syncing state.json
+ * via Nextcloud between Windows PC (GPU) and MacBook (Laptop) never overwrites local paths,
+ * app whitelists, or local-vs-cloud voice engine preferences!
+ */
+interface DeviceProfileOverlay {
+  t3CliPath?: string
+  defaultStudyRoot?: string
+  sandbox?: SandboxConfig
+  appLauncher?: AppSettings['appLauncher']
+  deviceName?: string
+  deviceRole?: PersonalOsConfig['deviceRole']
+  voiceLocal?: Partial<
+    Pick<
+      VoiceSettings,
+      | 'sttEngine'
+      | 'whisperModel'
+      | 'whisperDevice'
+      | 'gamingMode'
+      | 'routerProvider'
+      | 'routerModel'
+      | 'cloudRouterProvider'
+      | 'cloudRouterModel'
+      | 'routerEndpoint'
+      | 'routerApiKey'
+      | 'piperUrl'
+      | 'ttsVoiceName'
+    >
+  >
 }
 
 export const MODULE_COLORS = [
@@ -117,11 +154,73 @@ export function createDefaultVoiceSettings(): VoiceSettings {
     vadThreshold: 0.025,
     vadSilenceMs: 1100,
     smartRouterEnabled: true,
-    routerProvider: 'ollama',
+    gamingMode: false,
+    routerProvider: process.platform === 'darwin' ? 'auto' : 'auto',
     routerModel: 'qwen3.5:9b',
+    cloudRouterProvider: 'gemini',
+    cloudRouterModel: 'gemini-2.5-flash-lite',
     routerEndpoint: '',
     routerApiKey: ''
   }
+}
+
+export function createDefaultPersonalOsConfig(): PersonalOsConfig {
+  return {
+    deviceName: os.hostname() || (process.platform === 'darwin' ? 'MacBook' : 'Desktop-PC'),
+    deviceRole: process.platform === 'darwin' ? 'laptop' : 'desktop_gpu',
+    calendarFeeds: [],
+    webhooks: []
+  }
+}
+
+export function createDefaultRoutines(): PersonalRoutine[] {
+  const now = new Date().toISOString()
+  return [
+    {
+      id: 'routine-study',
+      name: 'Lernsession starten',
+      description: 'Wechselt in Lernapp, aktiviert Internetsperre und stellt einen 45-Minuten-Fokus-Timer.',
+      icon: 'book',
+      color: '#38bdf8',
+      voiceTriggers: ['lernsession starten', 'lernmodus starten', 'fokus modus', 'ich will lernen'],
+      steps: [
+        { type: 'switch_space', spaceId: DEFAULT_LEARNING_SPACE_ID },
+        { type: 'set_internet', internetAction: 'block' },
+        { type: 'set_gaming_mode', gamingMode: false },
+        { type: 'create_timer', timerMinutes: 45, timerTitle: 'Lernsession-Pause (45 Min. vorbei)' }
+      ],
+      createdAt: now,
+      updatedAt: now
+    },
+    {
+      id: 'routine-gaming',
+      name: 'Gaming-Modus',
+      description: 'Gibt 100 % GPU/VRAM frei (stoppt Ollama & Whisper) und schaltet Sprachbefehle auf Cloud um.',
+      icon: 'gamepad',
+      color: '#a78bfa',
+      voiceTriggers: ['gaming modus', 'gaming modus an', 'ich gehe zocken', 'zock modus'],
+      steps: [
+        { type: 'set_gaming_mode', gamingMode: true },
+        { type: 'stop_ollama' }
+      ],
+      createdAt: now,
+      updatedAt: now
+    },
+    {
+      id: 'routine-done',
+      name: 'Feierabend',
+      description: 'Stoppt lokales Ollama, gibt Speicher frei und öffnet deine Tagesübersicht.',
+      icon: 'moon',
+      color: '#34d399',
+      voiceTriggers: ['feierabend', 'tag beenden', 'schluss für heute'],
+      steps: [
+        { type: 'set_gaming_mode', gamingMode: false },
+        { type: 'stop_ollama' }
+      ],
+      createdAt: now,
+      updatedAt: now
+    }
+  ]
 }
 
 export function createDefaultSandboxConfig(initialRoots: string[] = []): SandboxConfig {
@@ -221,6 +320,7 @@ export function createDefaultSettings(storage: StoragePathsConfig): AppSettings 
       fs.existsSync(defaultStudyRoot) ? [defaultStudyRoot] : []
     ),
     appLauncher: createDefaultAppLauncherConfig(),
+    personalOs: createDefaultPersonalOsConfig(),
     voice: createDefaultVoiceSettings()
   }
 }
@@ -235,6 +335,7 @@ function writeJsonAtomic(filePath: string, payload: unknown): void {
 export class LernappStore {
   private bootstrapDir: string
   private bootstrapFile: string
+  private deviceProfileFile: string
   private storagePaths: StoragePathsConfig
   private stateFile: string
   private ankiCardsFile: string
@@ -245,12 +346,48 @@ export class LernappStore {
     this.bootstrapDir = customBootstrapDir || getOsDefaultDataDir()
     fs.mkdirSync(this.bootstrapDir, { recursive: true })
     this.bootstrapFile = path.join(this.bootstrapDir, 'bootstrap.json')
+    this.deviceProfileFile = path.join(this.bootstrapDir, 'device-profile.json')
     this.storagePaths = this.loadBootstrapPaths()
     this.stateFile = ''
     this.ankiCardsFile = ''
     this.ankiReviewsFile = ''
     this.applyPathsToFilenames()
     this.data = this.load()
+  }
+
+  private readDeviceProfile(): DeviceProfileOverlay | null {
+    if (!fs.existsSync(this.deviceProfileFile)) return null
+    try {
+      return JSON.parse(fs.readFileSync(this.deviceProfileFile, 'utf8')) as DeviceProfileOverlay
+    } catch {
+      return null
+    }
+  }
+
+  private writeDeviceProfile(settings: AppSettings): void {
+    const overlay: DeviceProfileOverlay = {
+      t3CliPath: settings.t3CliPath,
+      defaultStudyRoot: settings.defaultStudyRoot,
+      sandbox: settings.sandbox,
+      appLauncher: settings.appLauncher,
+      deviceName: settings.personalOs.deviceName,
+      deviceRole: settings.personalOs.deviceRole,
+      voiceLocal: {
+        sttEngine: settings.voice.sttEngine,
+        whisperModel: settings.voice.whisperModel,
+        whisperDevice: settings.voice.whisperDevice,
+        gamingMode: settings.voice.gamingMode,
+        routerProvider: settings.voice.routerProvider,
+        routerModel: settings.voice.routerModel,
+        cloudRouterProvider: settings.voice.cloudRouterProvider,
+        cloudRouterModel: settings.voice.cloudRouterModel,
+        routerEndpoint: settings.voice.routerEndpoint,
+        routerApiKey: settings.voice.routerApiKey,
+        piperUrl: settings.voice.piperUrl,
+        ttsVoiceName: settings.voice.ttsVoiceName
+      }
+    }
+    writeJsonAtomic(this.deviceProfileFile, overlay)
   }
 
   private loadBootstrapPaths(): StoragePathsConfig {
@@ -289,6 +426,8 @@ export class LernappStore {
       tasks: [],
       lists: [],
       reminders: [],
+      routines: createDefaultRoutines(),
+      inbox: [],
       cards: [],
       reviewLogs: []
     }
@@ -308,30 +447,66 @@ export class LernappStore {
     try {
       const raw = fs.readFileSync(this.stateFile, 'utf8')
       const parsed = JSON.parse(raw) as Partial<PersistedData>
+      const deviceOverlay = this.readDeviceProfile()
+
       const mergedSettings: AppSettings = {
         ...defaults.settings,
         ...(parsed.settings || {}),
         t3BaseDir: this.storagePaths.t3BaseDir,
+        t3CliPath: deviceOverlay?.t3CliPath || parsed.settings?.t3CliPath || defaults.settings.t3CliPath,
+        defaultStudyRoot:
+          deviceOverlay?.defaultStudyRoot ||
+          parsed.settings?.defaultStudyRoot ||
+          defaults.settings.defaultStudyRoot,
         internetPolicy: {
           ...defaults.settings.internetPolicy,
           ...(parsed.settings?.internetPolicy || {})
         },
-        sandbox: {
-          ...defaults.settings.sandbox,
-          ...(parsed.settings?.sandbox || {})
-        },
-        appLauncher: parsed.settings?.appLauncher
+        sandbox: deviceOverlay?.sandbox
+          ? { ...defaults.settings.sandbox, ...deviceOverlay.sandbox }
+          : {
+              ...defaults.settings.sandbox,
+              ...(parsed.settings?.sandbox || {})
+            },
+        appLauncher: deviceOverlay?.appLauncher
           ? {
               ...defaults.settings.appLauncher,
-              ...parsed.settings.appLauncher,
-              apps: Array.isArray(parsed.settings.appLauncher.apps)
-                ? parsed.settings.appLauncher.apps
+              ...deviceOverlay.appLauncher,
+              apps: Array.isArray(deviceOverlay.appLauncher.apps)
+                ? deviceOverlay.appLauncher.apps
                 : defaults.settings.appLauncher.apps
             }
-          : defaults.settings.appLauncher,
+          : parsed.settings?.appLauncher
+            ? {
+                ...defaults.settings.appLauncher,
+                ...parsed.settings.appLauncher,
+                apps: Array.isArray(parsed.settings.appLauncher.apps)
+                  ? parsed.settings.appLauncher.apps
+                  : defaults.settings.appLauncher.apps
+              }
+            : defaults.settings.appLauncher,
+        personalOs: {
+          ...defaults.settings.personalOs,
+          ...(parsed.settings?.personalOs || {}),
+          deviceName:
+            deviceOverlay?.deviceName ||
+            parsed.settings?.personalOs?.deviceName ||
+            defaults.settings.personalOs.deviceName,
+          deviceRole:
+            deviceOverlay?.deviceRole ||
+            parsed.settings?.personalOs?.deviceRole ||
+            defaults.settings.personalOs.deviceRole,
+          calendarFeeds: Array.isArray(parsed.settings?.personalOs?.calendarFeeds)
+            ? parsed.settings.personalOs.calendarFeeds
+            : [],
+          webhooks: Array.isArray(parsed.settings?.personalOs?.webhooks)
+            ? parsed.settings.personalOs.webhooks
+            : []
+        },
         voice: {
           ...defaults.settings.voice,
-          ...(parsed.settings?.voice || {})
+          ...(parsed.settings?.voice || {}),
+          ...(deviceOverlay?.voiceLocal || {})
         }
       }
       const spaces =
@@ -375,6 +550,11 @@ export class LernappStore {
         tasks: migratedTasks,
         lists: Array.isArray(parsed.lists) ? parsed.lists : [],
         reminders: Array.isArray(parsed.reminders) ? parsed.reminders : [],
+        routines:
+          Array.isArray(parsed.routines) && parsed.routines.length > 0
+            ? parsed.routines
+            : createDefaultRoutines(),
+        inbox: Array.isArray(parsed.inbox) ? parsed.inbox : [],
         cards,
         reviewLogs
       }
@@ -383,7 +563,9 @@ export class LernappStore {
         !Array.isArray(parsed.spaces) ||
         parsed.spaces.length === 0 ||
         !separateCards ||
-        !parsed.settings?.sandbox
+        !parsed.settings?.sandbox ||
+        !parsed.settings?.personalOs ||
+        !deviceOverlay
       ) {
         this.writeToDisk(loaded)
       }
@@ -414,18 +596,21 @@ export class LernappStore {
   }
 
   private writeToDisk(data: PersistedData): void {
-    // Store core state in dataDir and Anki data in ankiStorageDir (independent paths supported!)
+    // Store core state in dataDir, Anki in ankiStorageDir, and machine-local device-profile in bootstrapDir!
     const stateWithoutDuplicatedAnki = {
       settings: data.settings,
       spaces: data.spaces,
       modules: data.modules,
       tasks: data.tasks,
       lists: data.lists,
-      reminders: data.reminders
+      reminders: data.reminders,
+      routines: data.routines,
+      inbox: data.inbox
     }
     writeJsonAtomic(this.stateFile, stateWithoutDuplicatedAnki)
     writeJsonAtomic(this.ankiCardsFile, data.cards)
     writeJsonAtomic(this.ankiReviewsFile, data.reviewLogs)
+    this.writeDeviceProfile(data.settings)
   }
 
   public save(): void {
@@ -537,6 +722,18 @@ export class LernappStore {
               : this.data.settings.appLauncher.apps
           }
         : this.data.settings.appLauncher,
+      personalOs: patch.personalOs
+        ? {
+            ...this.data.settings.personalOs,
+            ...patch.personalOs,
+            calendarFeeds: Array.isArray(patch.personalOs.calendarFeeds)
+              ? patch.personalOs.calendarFeeds
+              : this.data.settings.personalOs.calendarFeeds,
+            webhooks: Array.isArray(patch.personalOs.webhooks)
+              ? patch.personalOs.webhooks
+              : this.data.settings.personalOs.webhooks
+          }
+        : this.data.settings.personalOs,
       voice: patch.voice
         ? {
             ...this.data.settings.voice,
@@ -970,6 +1167,121 @@ export class LernappStore {
     rem.updatedAt = now.toISOString()
     this.save()
     return rem
+  }
+
+  // ---------- Personal Routines ----------
+
+  public getRoutines(): PersonalRoutine[] {
+    return this.data.routines
+  }
+
+  public getRoutineById(id: string): PersonalRoutine | undefined {
+    return this.data.routines.find((r) => r.id === id)
+  }
+
+  public findRoutineByQuery(query: string): PersonalRoutine | undefined {
+    const q = query.trim().toLowerCase()
+    if (!q) return undefined
+    return (
+      this.data.routines.find((r) => r.name.trim().toLowerCase() === q) ||
+      this.data.routines.find((r) =>
+        r.voiceTriggers.some((vt) => q.includes(vt.trim().toLowerCase()) || vt.trim().toLowerCase() === q)
+      ) ||
+      this.data.routines.find((r) => r.name.trim().toLowerCase().includes(q) || q.includes(r.name.trim().toLowerCase()))
+    )
+  }
+
+  public createRoutine(input: {
+    name: string
+    description?: string
+    icon?: PersonalRoutine['icon']
+    color?: string
+    voiceTriggers?: string[]
+    steps?: RoutineStep[]
+  }): PersonalRoutine {
+    const now = new Date().toISOString()
+    const routine: PersonalRoutine = {
+      id: `routine-${crypto.randomUUID().slice(0, 8)}`,
+      name: input.name.trim(),
+      description: (input.description || '').trim(),
+      icon: input.icon || 'sparkles',
+      color: input.color || MODULE_COLORS[this.data.routines.length % MODULE_COLORS.length],
+      voiceTriggers: (input.voiceTriggers || []).map((s) => s.trim().toLowerCase()).filter(Boolean),
+      steps: Array.isArray(input.steps) ? input.steps : [],
+      createdAt: now,
+      updatedAt: now
+    }
+    this.data.routines.push(routine)
+    this.save()
+    return routine
+  }
+
+  public updateRoutine(
+    id: string,
+    patch: Partial<Omit<PersonalRoutine, 'id' | 'createdAt'>>
+  ): PersonalRoutine | null {
+    const r = this.data.routines.find((x) => x.id === id)
+    if (!r) return null
+    Object.assign(r, patch, { updatedAt: new Date().toISOString() })
+    this.save()
+    return r
+  }
+
+  public deleteRoutine(id: string): boolean {
+    const before = this.data.routines.length
+    this.data.routines = this.data.routines.filter((r) => r.id !== id)
+    if (this.data.routines.length !== before) {
+      this.save()
+      return true
+    }
+    return false
+  }
+
+  // ---------- Quick-Capture Inbox ----------
+
+  public getInbox(): InboxNote[] {
+    return this.data.inbox
+  }
+
+  public createInboxNote(input: {
+    text: string
+    category?: InboxNote['category']
+    spaceId?: string | null
+    moduleId?: string | null
+  }): InboxNote {
+    const note: InboxNote = {
+      id: `inbox-${crypto.randomUUID().slice(0, 8)}`,
+      text: input.text.trim(),
+      category: input.category || 'note',
+      spaceId: input.spaceId ?? null,
+      moduleId: input.moduleId ?? null,
+      processed: false,
+      createdAt: new Date().toISOString()
+    }
+    this.data.inbox.unshift(note)
+    this.save()
+    return note
+  }
+
+  public updateInboxNote(
+    id: string,
+    patch: Partial<Omit<InboxNote, 'id' | 'createdAt'>>
+  ): InboxNote | null {
+    const note = this.data.inbox.find((n) => n.id === id)
+    if (!note) return null
+    Object.assign(note, patch)
+    this.save()
+    return note
+  }
+
+  public deleteInboxNote(id: string): boolean {
+    const before = this.data.inbox.length
+    this.data.inbox = this.data.inbox.filter((n) => n.id !== id)
+    if (this.data.inbox.length !== before) {
+      this.save()
+      return true
+    }
+    return false
   }
 
   public getCards(): AnkiCard[] {

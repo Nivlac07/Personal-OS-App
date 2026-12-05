@@ -74,7 +74,13 @@ export interface WorkspaceSpace {
 }
 
 export type VoiceSttEngine = 'webspeech' | 'whisper_local'
-export type VoiceRouterProvider = 'ollama' | 'openai_compatible' | 'heuristic'
+export type VoiceRouterProvider =
+  | 'auto'
+  | 'ollama'
+  | 'gemini'
+  | 'openai_compatible'
+  | 'claude_cli'
+  | 'heuristic'
 
 export interface VoiceSettings {
   sttEngine: VoiceSttEngine
@@ -95,10 +101,123 @@ export interface VoiceSettings {
   vadThreshold: number
   vadSilenceMs: number
   smartRouterEnabled: boolean
+  gamingMode: boolean
   routerProvider: VoiceRouterProvider
   routerModel: string
+  cloudRouterProvider: 'gemini' | 'openai_compatible' | 'claude_cli'
+  cloudRouterModel: string
   routerEndpoint: string
   routerApiKey: string
+}
+
+export interface CalendarFeedConfig {
+  id: string
+  name: string
+  url: string
+  color: string
+  enabled: boolean
+}
+
+export interface CalendarEventItem {
+  id: string
+  feedId: string
+  feedName: string
+  color: string
+  title: string
+  startAt: string
+  endAt: string
+  allDay: boolean
+  location: string
+}
+
+export interface AllowedWebhook {
+  id: string
+  name: string
+  url: string
+  method: 'POST' | 'GET'
+  aliases: string[]
+  enabled: boolean
+}
+
+export interface RoutineStep {
+  type:
+    | 'switch_space'
+    | 'open_module'
+    | 'set_internet'
+    | 'set_gaming_mode'
+    | 'stop_ollama'
+    | 'create_timer'
+    | 'open_app'
+    | 'trigger_webhook'
+  spaceId?: string | null
+  moduleId?: string | null
+  internetAction?: 'block' | 'allow' | 'temp_15m'
+  gamingMode?: boolean
+  timerMinutes?: number
+  timerTitle?: string
+  appName?: string
+  webhookId?: string
+}
+
+export interface PersonalRoutine {
+  id: string
+  name: string
+  description: string
+  icon: 'sparkles' | 'book' | 'gamepad' | 'moon' | 'rocket' | 'coffee'
+  color: string
+  voiceTriggers: string[]
+  steps: RoutineStep[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface InboxNote {
+  id: string
+  text: string
+  category: 'idea' | 'note' | 'todo' | 'reference'
+  spaceId: string | null
+  moduleId: string | null
+  processed: boolean
+  createdAt: string
+}
+
+export interface LocalSearchHit {
+  fullPath: string
+  name: string
+  extension: string
+  lineNumber: number
+  snippet: string
+  score: number
+}
+
+export interface AssistantHistoryEntry {
+  id: string
+  timestamp: string
+  userText: string
+  spokenReply: string
+  engineUsed: VoiceRouterProvider
+  actions: string[]
+  fileCandidates?: Array<{ name: string; fullPath: string; extension: string }>
+  lastAppName?: string | null
+}
+
+export interface DailyBriefingData {
+  generatedAt: string
+  greeting: string
+  spokenSummary: string
+  openTasksCount: number
+  dueRemindersCount: number
+  dueAnkiCount: number
+  todayEvents: CalendarEventItem[]
+  upcomingExams: Array<{ moduleId: string; name: string; examDate: string; daysLeft: number }>
+  topTasks: Array<{ id: string; title: string; scopeLabel: string }>
+}
+
+export interface PersonalOsConfig {
+  deviceName: string
+  deviceRole: 'desktop_gpu' | 'laptop' | 'homeserver'
+  calendarFeeds: CalendarFeedConfig[]
+  webhooks: AllowedWebhook[]
 }
 
 export type AllowedAppCategory = 'browser' | 'editor' | 'office' | 'media' | 'utility' | 'other'
@@ -173,6 +292,7 @@ export interface AppSettings {
   internetPolicy: InternetPolicy
   sandbox: SandboxConfig
   appLauncher: AppLauncherConfig
+  personalOs: PersonalOsConfig
   voice: VoiceSettings
 }
 
@@ -258,6 +378,8 @@ export type AssistantUiAction =
   | { type: 'open_view'; view: 'today' | 'lists' | 'anki' | 'stats' | 'settings'; tab?: string }
   | { type: 'open_list'; listId: string; listName: string }
   | { type: 'start_anki_study'; moduleId?: string | null }
+  | { type: 'unload_whisper' }
+  | { type: 'show_search_results'; query: string; hits: LocalSearchHit[] }
   | { type: 'read_last_answer' }
   | { type: 'stop_speaking' }
   | {
@@ -408,6 +530,9 @@ export interface WorkspaceSnapshot {
   lists: CustomList[]
   reminders: Reminder[]
   dueReminders: Reminder[]
+  routines: PersonalRoutine[]
+  inbox: InboxNote[]
+  assistantHistory: AssistantHistoryEntry[]
   effectiveAllowedRoots: string[]
   threads: T3ThreadSummary[]
   cards: AnkiCard[]
