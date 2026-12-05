@@ -1,0 +1,30 @@
+{
+  "name": "lernapp",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Persönliche Lernapp mit 1:1 T3-Code KI-Threads, Modulen & Aufgaben, Anki-Browser/FSRS-Trainer und schaltbarer KI-Internetsperre.",
+  "scripts": {
+    "build": "node scripts/build-web.mjs",
+    "start": "node scripts/build-web.mjs && node src/server/index.ts",
+    "serve": "node src/server/index.ts",
+    "dev": "node scripts/build-web.mjs && node src/server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/core.test.ts"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "katex": "^0.16.22",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/katex": "^0.16.7",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "esbuild-wasm": "^0.25.12",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.8.3"
+  }
+}
