@@ -1,12 +1,14 @@
 import http from 'http'
+import https from 'https'
 import net from 'net'
+import tls from 'tls'
 import type { Duplex } from 'stream'
 import zlib from 'zlib'
 import type { T3Manager } from './t3Manager.ts'
 
 export interface T3ProxyOptions {
   proxyPort: number
-  targetPort: number
+  getTargetUrl: () => string
   appOrigin: string
   t3Manager: T3Manager
   getHideSidebar: () => boolean
@@ -601,11 +603,36 @@ export class T3ReverseProxy {
     })
   }
 
+  private parseTarget(): {
+    isHttps: boolean
+    hostname: string
+    port: number
+    hostHeader: string
+    origin: string
+    basePath: string
+  } {
+    const raw = (this.options.getTargetUrl() || 'http://127.0.0.1:4331').trim().replace(/\/+$/, '')
+    const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`)
+    const isHttps = parsed.protocol === 'https:'
+    const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80
+    const defaultPort = isHttps ? 443 : 80
+    const hostHeader = port === defaultPort ? parsed.hostname : `${parsed.hostname}:${port}`
+    return {
+      isHttps,
+      hostname: parsed.hostname,
+      port,
+      hostHeader,
+      origin: `${parsed.protocol}//${hostHeader}`,
+      basePath: parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '')
+    }
+  }
+
   private handleHttp(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const target = this.parseTarget()
     const headers: http.OutgoingHttpHeaders = { ...req.headers }
-    const targetOrigin = `http://127.0.0.1:${this.options.targetPort}`
+    const targetOrigin = target.origin
     const proxyOrigin = `http://127.0.0.1:${this.options.proxyPort}`
-    headers.host = `127.0.0.1:${this.options.targetPort}`
+    headers.host = target.hostHeader
     if (typeof headers.origin === 'string' && headers.origin.startsWith(proxyOrigin)) {
       headers.origin = targetOrigin
     }
@@ -618,26 +645,31 @@ export class T3ReverseProxy {
       delete headers['accept-encoding']
     }
 
-    const proxyReq = http.request(
+    const reqFn = target.isHttps ? https.request : http.request
+    const proxyReq = reqFn(
       {
-        hostname: '127.0.0.1',
-        port: this.options.targetPort,
-        path: req.url || '/',
+        hostname: target.hostname,
+        port: target.port,
+        path: `${target.basePath}${req.url || '/'}`,
         method: req.method || 'GET',
-        headers
+        headers,
+        rejectUnauthorized: false
       },
       (proxyRes) => {
         const resHeaders: http.OutgoingHttpHeaders = { ...proxyRes.headers }
         delete resHeaders['x-frame-options']
 
-        // Ensure auth cookies persist cleanly inside the same-site 127.0.0.1 iframe
+        // Ensure auth cookies persist cleanly inside the local 127.0.0.1 iframe (even when upstream is HTTPS!)
+        const rewriteCookie = (c: string) =>
+          c
+            .replace(/;\s*SameSite=Strict/gi, '; SameSite=Lax')
+            .replace(/;\s*Secure/gi, '')
+            .replace(/;\s*Domain=[^;]+/gi, '')
         const setCookie = resHeaders['set-cookie']
         if (Array.isArray(setCookie)) {
-          resHeaders['set-cookie'] = setCookie.map((c) =>
-            c.replace(/;\s*SameSite=Strict/gi, '; SameSite=Lax')
-          )
+          resHeaders['set-cookie'] = setCookie.map(rewriteCookie)
         } else if (typeof setCookie === 'string') {
-          resHeaders['set-cookie'] = setCookie.replace(/;\s*SameSite=Strict/gi, '; SameSite=Lax')
+          resHeaders['set-cookie'] = rewriteCookie(setCookie)
         }
 
         const csp = resHeaders['content-security-policy'] as string | string[] | undefined
@@ -710,9 +742,9 @@ export class T3ReverseProxy {
       }
       res.end(`<!doctype html><html><body style="background:#161b22;color:#cbd5e1;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
         <div style="text-align:center">
-          <p style="font-size:16px;margin:0 0 8px">T3 Code Server startet noch…</p>
-          <p style="font-size:12px;color:#64748b;margin:0">Lädt automatisch neu.</p>
-          <script>setTimeout(() => location.reload(), 1500)</script>
+          <p style="font-size:16px;margin:0 0 8px">T3 Code Server startet noch oder ist nicht erreichbar…</p>
+          <p style="font-size:12px;color:#64748b;margin:0">Ziel: ${target.origin} · Lädt automatisch neu.</p>
+          <script>setTimeout(() => location.reload(), 2000)</script>
         </div>
       </body></html>`)
     })
@@ -721,15 +753,18 @@ export class T3ReverseProxy {
   }
 
   private handleUpgrade(req: http.IncomingMessage, clientSocket: Duplex, head: Buffer): void {
-    const targetSocket = net.connect(this.options.targetPort, '127.0.0.1', () => {
-      const headerLines: string[] = [`${req.method || 'GET'} ${req.url || '/'} HTTP/1.1`]
+    const target = this.parseTarget()
+    const onConnect = () => {
+      const headerLines: string[] = [
+        `${req.method || 'GET'} ${target.basePath}${req.url || '/'} HTTP/1.1`
+      ]
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
         const key = req.rawHeaders[i]
         const val = req.rawHeaders[i + 1]
         if (key.toLowerCase() === 'host') {
-          headerLines.push(`Host: 127.0.0.1:${this.options.targetPort}`)
+          headerLines.push(`Host: ${target.hostHeader}`)
         } else if (key.toLowerCase() === 'origin') {
-          headerLines.push(`Origin: http://127.0.0.1:${this.options.targetPort}`)
+          headerLines.push(`Origin: ${target.origin}`)
         } else {
           headerLines.push(`${key}: ${val}`)
         }
@@ -740,7 +775,19 @@ export class T3ReverseProxy {
       }
       targetSocket.pipe(clientSocket)
       clientSocket.pipe(targetSocket)
-    })
+    }
+
+    const targetSocket: Duplex = target.isHttps
+      ? tls.connect(
+          {
+            host: target.hostname,
+            port: target.port,
+            servername: target.hostname,
+            rejectUnauthorized: false
+          },
+          onConnect
+        )
+      : net.connect(target.port, target.hostname, onConnect)
 
     targetSocket.on('error', () => {
       try {

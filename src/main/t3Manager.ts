@@ -3,7 +3,34 @@ import path from 'path'
 import os from 'os'
 import { spawn, execFile, type ChildProcess } from 'child_process'
 import { EventEmitter } from 'events'
-import type { AppSettings, LearningModule, T3Status, T3ThreadSummary } from '../shared/types.ts'
+import type {
+  AppSettings,
+  LearningModule,
+  PathMappingRule,
+  T3Status,
+  T3ThreadSummary
+} from '../shared/types.ts'
+
+export function mapLocalPathToRemote(localPath: string, mappings: PathMappingRule[] = []): string {
+  const clean = (localPath || '').trim()
+  if (!clean || !mappings || mappings.length === 0) return clean
+  const normSlash = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
+  const inputNorm = normSlash(clean)
+  const inputCmp = process.platform === 'win32' ? inputNorm.toLowerCase() : inputNorm
+
+  for (const rule of mappings) {
+    const lp = normSlash((rule.localPrefix || '').trim())
+    const rp = normSlash((rule.remotePrefix || '').trim())
+    if (!lp || !rp) continue
+    const lpCmp = process.platform === 'win32' ? lp.toLowerCase() : lp
+    if (inputCmp === lpCmp) return rp
+    if (inputCmp.startsWith(`${lpCmp}/`)) {
+      const rest = inputNorm.slice(lp.length)
+      return `${rp}${rest}`
+    }
+  }
+  return clean
+}
 
 const DEFAULT_T3_EXE = path.join(
   process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
@@ -46,7 +73,7 @@ export class T3Manager extends EventEmitter {
     this.status = {
       running: false,
       ready: false,
-      serverUrl: `http://127.0.0.1:${settings.t3ServerPort}`,
+      serverUrl: this.getEffectiveTargetUrl(),
       proxyUrl: `http://127.0.0.1:${settings.t3ProxyPort}`,
       pairingToken: null,
       pairingUrl: null,
@@ -57,12 +84,134 @@ export class T3Manager extends EventEmitter {
     }
   }
 
+  public isRemoteMode(): boolean {
+    return this.settings.t3Mode === 'remote' && Boolean((this.settings.t3RemoteUrl || '').trim())
+  }
+
+  public getEffectiveTargetUrl(): string {
+    if (this.isRemoteMode()) {
+      return (this.settings.t3RemoteUrl || '').trim().replace(/\/+$/, '')
+    }
+    return `http://127.0.0.1:${this.settings.t3ServerPort}`
+  }
+
   public updateSettings(next: AppSettings): void {
     this.settings = next
-    this.status.serverUrl = `http://127.0.0.1:${next.t3ServerPort}`
+    this.status.serverUrl = this.getEffectiveTargetUrl()
     this.status.proxyUrl = `http://127.0.0.1:${next.t3ProxyPort}`
     this.status.baseDir = next.t3BaseDir
     this.status.cliPath = next.t3CliPath
+  }
+
+  private async callRemoteHub<T>(
+    endpoint: string,
+    method: 'GET' | 'POST' = 'GET',
+    body?: unknown
+  ): Promise<T | null> {
+    const hubUrl = (this.settings.t3RemoteHubUrl || '').trim().replace(/\/+$/, '')
+    if (!hubUrl) return null
+    const token = (this.settings.t3RemoteHubToken || '').trim()
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 12000)
+    try {
+      const headers: Record<string, string> = {
+        accept: 'application/json'
+      }
+      if (token) headers['x-lernapp-token'] = token
+      if (body !== undefined) headers['content-type'] = 'application/json'
+      const res = await fetch(`${hubUrl}${endpoint}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: controller.signal
+      })
+      if (!res.ok) {
+        this.pushLog(`[remote-hub ${endpoint}] HTTP ${res.status}`)
+        return null
+      }
+      return (await res.json()) as T
+    } catch (err) {
+      this.pushLog(
+        `[remote-hub ${endpoint}] ${err instanceof Error ? err.message : String(err)}`
+      )
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  public async testRemoteConnection(
+    customUrl?: string,
+    customHubUrl?: string,
+    customHubToken?: string
+  ): Promise<{
+    ok: boolean
+    status?: number
+    latencyMs: number
+    error?: string
+    hubOk?: boolean
+    hubError?: string
+  }> {
+    const rawUrl = (customUrl ?? this.settings.t3RemoteUrl ?? '').trim().replace(/\/+$/, '')
+    if (!rawUrl) {
+      return { ok: false, latencyMs: 0, error: 'Keine Remote-URL angegeben.' }
+    }
+    const started = Date.now()
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 7000)
+    let ok = false
+    let status: number | undefined
+    let error: string | undefined
+    try {
+      const res = await fetch(rawUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal
+      })
+      status = res.status
+      // Any HTTP response (<500) from T3 web server means the server is alive
+      ok = res.status > 0 && res.status < 500
+      if (!ok) error = `HTTP ${res.status}`
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err)
+    } finally {
+      clearTimeout(timer)
+    }
+
+    const latencyMs = Date.now() - started
+
+    // Optionally also test the KI-Hub bridge on Proxmox if configured
+    const hubUrl = (customHubUrl ?? this.settings.t3RemoteHubUrl ?? '').trim().replace(/\/+$/, '')
+    const hubToken = (customHubToken ?? this.settings.t3RemoteHubToken ?? '').trim()
+    let hubOk: boolean | undefined
+    let hubError: string | undefined
+    if (hubUrl) {
+      const hubCtrl = new AbortController()
+      const hubTimer = setTimeout(() => hubCtrl.abort(), 5000)
+      try {
+        const headers: Record<string, string> = {}
+        if (hubToken) headers['x-lernapp-token'] = hubToken
+        const hubRes = await fetch(`${hubUrl}/api/t3/bridge-ping`, {
+          method: 'GET',
+          headers,
+          signal: hubCtrl.signal
+        })
+        hubOk = hubRes.ok
+        if (!hubRes.ok) {
+          hubError =
+            hubRes.status === 401
+              ? 'Bridge-Token ungültig (HTTP 401)'
+              : `Bridge HTTP ${hubRes.status}`
+        }
+      } catch (err) {
+        hubOk = false
+        hubError = err instanceof Error ? err.message : String(err)
+      } finally {
+        clearTimeout(hubTimer)
+      }
+    }
+
+    return { ok, status, latencyMs, error, hubOk, hubError }
   }
 
   public getStatus(): T3Status {
@@ -118,14 +267,16 @@ export class T3Manager extends EventEmitter {
     }
 
     // macOS / Linux launcher
-    const macCandidates = [
+    const unixCandidates = [
       configuredCli,
+      path.join(os.homedir(), '.local', 'bin', 't3'),
       path.join(os.homedir(), '.t3', 'bin', 't3'),
       '/opt/homebrew/bin/t3',
-      '/usr/local/bin/t3'
+      '/usr/local/bin/t3',
+      '/usr/bin/t3'
     ].filter(Boolean)
 
-    const resolvedBin = macCandidates.find((p) => fs.existsSync(p)) || configuredCli || 't3'
+    const resolvedBin = unixCandidates.find((p) => fs.existsSync(p)) || configuredCli || 't3'
     return {
       command: resolvedBin,
       baseArgs: [],
@@ -175,19 +326,39 @@ export class T3Manager extends EventEmitter {
   }
 
   public async start(): Promise<void> {
+    if (this.isRemoteMode()) {
+      await this.stop()
+      const remoteUrl = this.getEffectiveTargetUrl()
+      this.status.serverUrl = remoteUrl
+      this.status.running = true
+      this.status.error = null
+      this.pushLog(`[lernapp] Verbinde mit zentralem T3 Code Server: ${remoteUrl}`)
+      const check = await this.testRemoteConnection(remoteUrl)
+      this.status.ready = check.ok
+      if (!check.ok) {
+        this.status.error = `Zentraler T3 Code Server (${remoteUrl}) nicht erreichbar: ${check.error || 'Timeout'}`
+        this.pushLog(this.status.error)
+      } else {
+        this.pushLog(`[lernapp] Zentraler T3 Code Server erreichbar (${remoteUrl}).`)
+      }
+      this.emit('status', this.getStatus())
+      return
+    }
+
     if (this.child && this.status.running) return
     this.stopping = false
     fs.mkdirSync(this.settings.t3BaseDir, { recursive: true })
     await this.cleanupStaleLernappT3()
 
     const launcher = this.resolveLauncher()
+    const bindHost = (process.env.T3_HOST || '127.0.0.1').trim() || '127.0.0.1'
     const args = [
       ...launcher.baseArgs,
       'serve',
       '--mode',
       'web',
       '--host',
-      '127.0.0.1',
+      bindHost,
       '--port',
       String(this.settings.t3ServerPort),
       '--base-dir',
@@ -335,6 +506,16 @@ export class T3Manager extends EventEmitter {
   }
 
   public async mintPairingToken(): Promise<string | null> {
+    if (this.isRemoteMode()) {
+      const remote = await this.callRemoteHub<{ token?: string | null }>('/api/t3/mint-pair', 'POST')
+      if (remote?.token) {
+        this.status.pairingToken = remote.token
+        this.status.pairingUrl = `${this.status.serverUrl}/pair#token=${remote.token}`
+        this.emit('status', this.getStatus())
+        return remote.token
+      }
+      return null
+    }
     try {
       const { stdout } = await this.runCli(
         [
@@ -387,6 +568,15 @@ export class T3Manager extends EventEmitter {
 
   public async addProject(folderPath: string, title: string): Promise<string | null> {
     if (!this.status.ready) return null
+    if (this.isRemoteMode()) {
+      const mapped = mapLocalPathToRemote(folderPath, this.settings.pathMappings)
+      const remote = await this.callRemoteHub<{ projectId?: string | null }>(
+        '/api/t3/remote-project-add',
+        'POST',
+        { folderPath: mapped, title }
+      )
+      return remote?.projectId ?? null
+    }
     try {
       const { stdout } = await this.runCli([
         'project',
@@ -413,6 +603,11 @@ export class T3Manager extends EventEmitter {
 
   public async removeProject(projectIdOrPath: string): Promise<void> {
     if (!this.status.ready) return
+    if (this.isRemoteMode()) {
+      const mapped = mapLocalPathToRemote(projectIdOrPath, this.settings.pathMappings)
+      await this.callRemoteHub('/api/t3/remote-project-remove', 'POST', { projectIdOrPath: mapped })
+      return
+    }
     try {
       await this.runCli([
         'project',
@@ -429,6 +624,18 @@ export class T3Manager extends EventEmitter {
 
   public async listThreadsForModules(modules: LearningModule[]): Promise<T3ThreadSummary[]> {
     if (!this.status.ready || modules.length === 0) return []
+    if (this.isRemoteMode()) {
+      const mappedModules = modules.map((m) => ({
+        ...m,
+        folderPath: mapLocalPathToRemote(m.folderPath, this.settings.pathMappings)
+      }))
+      const remote = await this.callRemoteHub<{ threads?: T3ThreadSummary[] }>(
+        '/api/t3/remote-threads',
+        'POST',
+        { modules: mappedModules }
+      )
+      return Array.isArray(remote?.threads) ? remote.threads : []
+    }
     const all: T3ThreadSummary[] = []
     const seen = new Set<string>()
 
@@ -484,6 +691,21 @@ export class T3Manager extends EventEmitter {
     message: string,
     title?: string
   ): Promise<{ threadId: string | null; raw: string }> {
+    if (this.isRemoteMode()) {
+      const mappedMod: LearningModule = {
+        ...module,
+        folderPath: mapLocalPathToRemote(module.folderPath, this.settings.pathMappings)
+      }
+      const remote = await this.callRemoteHub<{ threadId?: string | null; raw?: string }>(
+        '/api/t3/remote-thread-start',
+        'POST',
+        { module: mappedMod, message, title }
+      )
+      return {
+        threadId: remote?.threadId ?? null,
+        raw: remote?.raw ?? ''
+      }
+    }
     const target = module.t3ProjectId || module.folderPath
     const args = ['thread', 'start', '--base-dir', this.settings.t3BaseDir, '--json']
     if (title) {

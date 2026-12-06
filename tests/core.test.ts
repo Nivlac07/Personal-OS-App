@@ -38,6 +38,7 @@ import {
   resetVoiceMemory
 } from '../src/main/voiceBrain.ts'
 import { parseVoiceCommand } from '../src/renderer/src/utils/voiceCommands.ts'
+import { mapLocalPathToRemote, T3Manager } from '../src/main/t3Manager.ts'
 import type { InternetPolicy } from '../src/shared/types.ts'
 
 function makePolicy(overrides: Partial<InternetPolicy> = {}): InternetPolicy {
@@ -1039,5 +1040,65 @@ test('Personal OS: device-profile isolates machine settings, iCal parser, sandbo
     fs.rmSync(bootA, { recursive: true, force: true })
     fs.rmSync(bootB, { recursive: true, force: true })
     fs.rmSync(sharedNextcloud, { recursive: true, force: true })
+  }
+})
+
+test('Proxmox Central T3 Mode: mapLocalPathToRemote & device-local isolation', () => {
+  // 1. Windows <-> Linux Proxmox LXC path mapping
+  const winRules = [
+    { localPrefix: 'C:\\Users\\login\\Nextcloud', remotePrefix: '/srv/nextcloud' },
+    { localPrefix: '/Users/alex/Nextcloud/', remotePrefix: '/srv/nextcloud/' }
+  ]
+  assert.equal(
+    mapLocalPathToRemote('C:\\Users\\login\\Nextcloud\\Projekte\\Lernapp', winRules),
+    '/srv/nextcloud/Projekte/Lernapp'
+  )
+  assert.equal(
+    mapLocalPathToRemote('c:\\users\\login\\nextcloud', winRules),
+    '/srv/nextcloud'
+  )
+  assert.equal(
+    mapLocalPathToRemote('/Users/alex/Nextcloud/Studium/Elektronik', winRules),
+    '/srv/nextcloud/Studium/Elektronik'
+  )
+  // Prefix boundary check: must not match "Nextcloud2"
+  assert.equal(
+    mapLocalPathToRemote('C:\\Users\\login\\Nextcloud2\\Projekte', winRules),
+    'C:\\Users\\login\\Nextcloud2\\Projekte'
+  )
+
+  // 2. Device-local isolation between PC and Laptop sharing Nextcloud state.json
+  const bootPC = fs.mkdtempSync(path.join(os.tmpdir(), 'lernapp-t3-pc-'))
+  const bootLaptop = fs.mkdtempSync(path.join(os.tmpdir(), 'lernapp-t3-laptop-'))
+  const sharedData = fs.mkdtempSync(path.join(os.tmpdir(), 'lernapp-t3-shared-'))
+  try {
+    const pc = new LernappStore(bootPC)
+    pc.updateStoragePaths({ dataDir: sharedData }, 'copy_existing')
+    pc.updateSettings({
+      t3Mode: 'remote',
+      t3RemoteUrl: 'http://192.168.178.50:4331',
+      t3RemoteHubUrl: 'http://192.168.178.50:4330',
+      t3RemoteHubToken: 'secret-token-pc',
+      pathMappings: [{ localPrefix: 'C:\\Users\\login\\Nextcloud', remotePrefix: '/srv/nextcloud' }]
+    })
+
+    const laptop = new LernappStore(bootLaptop)
+    laptop.updateStoragePaths({ dataDir: sharedData }, 'use_target')
+    // Laptop keeps its own local device-profile.json instead of inheriting PC's Windows path mapping
+    assert.equal(laptop.getSettings().t3Mode, 'local')
+    assert.deepEqual(laptop.getSettings().pathMappings, [])
+
+    const pcReloaded = new LernappStore(bootPC)
+    assert.equal(pcReloaded.getSettings().t3Mode, 'remote')
+    assert.equal(pcReloaded.getSettings().t3RemoteUrl, 'http://192.168.178.50:4331')
+    assert.equal(pcReloaded.getSettings().pathMappings.length, 1)
+
+    const mgr = new T3Manager(pcReloaded.getSettings())
+    assert.equal(mgr.isRemoteMode(), true)
+    assert.equal(mgr.getEffectiveTargetUrl(), 'http://192.168.178.50:4331')
+  } finally {
+    fs.rmSync(bootPC, { recursive: true, force: true })
+    fs.rmSync(bootLaptop, { recursive: true, force: true })
+    fs.rmSync(sharedData, { recursive: true, force: true })
   }
 })

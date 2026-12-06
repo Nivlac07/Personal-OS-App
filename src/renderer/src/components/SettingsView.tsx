@@ -18,6 +18,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Server,
   Settings,
   Shield,
   ShieldCheck,
@@ -40,6 +41,7 @@ import type {
   CalendarFeedConfig,
   InternetLogEntry,
   InternetPolicyMode,
+  PathMappingRule,
   PersonalOsConfig,
   SandboxConfig,
   SearchEngineId,
@@ -161,6 +163,37 @@ export const SettingsView: React.FC<Props> = ({
   )
   const [t3CliPath, setT3CliPath] = useState(settings.t3CliPath)
   const [t3BaseDir, setT3BaseDir] = useState(settings.t3BaseDir)
+
+  const [t3Mode, setT3Mode] = useState<'local' | 'remote'>(settings.t3Mode || 'local')
+  const [t3RemoteUrl, setT3RemoteUrl] = useState(settings.t3RemoteUrl || '')
+  const [t3RemoteHubUrl, setT3RemoteHubUrl] = useState(settings.t3RemoteHubUrl || '')
+  const [t3RemoteHubToken, setT3RemoteHubToken] = useState(settings.t3RemoteHubToken || '')
+  const [pathMappings, setPathMappings] = useState<PathMappingRule[]>(settings.pathMappings || [])
+  const [newLocalPrefix, setNewLocalPrefix] = useState('')
+  const [newRemotePrefix, setNewRemotePrefix] = useState('/srv/nextcloud')
+  const [testingRemote, setTestingRemote] = useState(false)
+  const [remoteTestResult, setRemoteTestResult] = useState<{
+    ok: boolean
+    status?: number
+    latencyMs: number
+    error?: string
+    hubOk?: boolean
+    hubError?: string
+  } | null>(null)
+
+  useEffect(() => {
+    setT3Mode(settings.t3Mode || 'local')
+    setT3RemoteUrl(settings.t3RemoteUrl || '')
+    setT3RemoteHubUrl(settings.t3RemoteHubUrl || '')
+    setT3RemoteHubToken(settings.t3RemoteHubToken || '')
+    setPathMappings(settings.pathMappings || [])
+  }, [
+    settings.t3Mode,
+    settings.t3RemoteUrl,
+    settings.t3RemoteHubUrl,
+    settings.t3RemoteHubToken,
+    settings.pathMappings
+  ])
 
   const showNotice = (msg: string) => {
     setNotice(msg)
@@ -2168,6 +2201,296 @@ export const SettingsView: React.FC<Props> = ({
 
       {tab === 't3' && (
         <div className="space-y-5">
+          {/* Central Proxmox / Remote vs Local Mode Card */}
+          <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                  <Server className="h-4 w-4 text-sky-400" />
+                  T3 Code Server-Standort (Lokal vs. Proxmox LXC)
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 max-w-2xl">
+                  Betreibe T3 Code lokal auf diesem Gerät oder verbinde dich mit einer zentralen
+                  T3-Code-Instanz auf deinem Proxmox-Server. Im Zentral-Modus sind alle Chats &amp;
+                  Threads live zwischen PC, Laptop und Smartphone gespiegelt (ohne SQLite-Konflikte).
+                </p>
+              </div>
+              <span className="rounded-lg bg-slate-800/80 border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300">
+                Gerätelokal gespeichert (device-profile.json)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setT3Mode('local')}
+                className={`rounded-xl border p-3.5 text-left transition-all ${
+                  t3Mode === 'local'
+                    ? 'bg-sky-500/10 border-sky-400/60 ring-1 ring-sky-400/30'
+                    : 'bg-[#161b22] border-[#2a3441] hover:border-[#3b495e]'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                  <Laptop className={`h-4 w-4 ${t3Mode === 'local' ? 'text-sky-400' : 'text-slate-400'}`} />
+                  Lokal (dieser Rechner)
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400 leading-relaxed">
+                  Startet den lokal installierten T3 Code Server direkt auf diesem PC/Laptop.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setT3Mode('remote')}
+                className={`rounded-xl border p-3.5 text-left transition-all ${
+                  t3Mode === 'remote'
+                    ? 'bg-sky-500/10 border-sky-400/60 ring-1 ring-sky-400/30'
+                    : 'bg-[#161b22] border-[#2a3441] hover:border-[#3b495e]'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                  <Server className={`h-4 w-4 ${t3Mode === 'remote' ? 'text-sky-400' : 'text-slate-400'}`} />
+                  Zentraler Server (Proxmox LXC / Remote)
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400 leading-relaxed">
+                  Alle Chats laufen zentral im Proxmox-Container (über LAN oder Tailscale) und sind
+                  auf jedem Gerät sofort live synchron.
+                </p>
+              </button>
+            </div>
+
+            {t3Mode === 'remote' && (
+              <div className="space-y-4 pt-2 border-t border-[#2a3441]">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Zentrale T3 Code Server URL *
+                    </label>
+                    <input
+                      type="text"
+                      value={t3RemoteUrl}
+                      onChange={(e) => setT3RemoteUrl(e.target.value)}
+                      placeholder="http://192.168.178.50:4331 oder https://t3.tailnet.ts.net"
+                      className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs font-mono text-white focus:border-sky-500 focus:outline-none"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Wird vom lokalen KI-Hub Reverse-Proxy 1:1 (inkl. WebSockets &amp; Sidebar-Steuerung) weitergeleitet.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      KI-Hub Bridge URL auf Proxmox (empfohlen)
+                    </label>
+                    <input
+                      type="text"
+                      value={t3RemoteHubUrl}
+                      onChange={(e) => setT3RemoteHubUrl(e.target.value)}
+                      placeholder="http://192.168.178.50:4330"
+                      className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs font-mono text-white focus:border-sky-500 focus:outline-none"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Ermöglicht automatische Thread-Liste, Projekt-Anlage &amp; Auto-Pairing aus dem Container.
+                    </p>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Bridge Token (aus <span className="font-mono">proxmox-install.sh</span>)
+                  </label>
+                  <input
+                    type="password"
+                    value={t3RemoteHubToken}
+                    onChange={(e) => setT3RemoteHubToken(e.target.value)}
+                    placeholder="LERNAPP_STATIC_TOKEN aus dem Proxmox-Container"
+                    className="w-full rounded-xl bg-[#161b22] border border-[#2d3746] px-3 py-2 text-xs font-mono text-white focus:border-sky-500 focus:outline-none"
+                  />
+                </div>
+
+                {/* Path Mapping Editor */}
+                <div className="rounded-xl bg-[#161b22] border border-[#2a3441] p-3.5 space-y-3">
+                  <div>
+                    <div className="text-xs font-semibold text-white">
+                      Pfad-Mapping (Lokaler Rechner ↔ Proxmox LXC)
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Übersetzt deine lokalen Nextcloud-/Projekt-Ordner automatisch auf den passenden Pfad im Linux-Container
+                      (z. B. <span className="font-mono text-slate-300">C:\Users\login\Nextcloud</span> →{' '}
+                      <span className="font-mono text-slate-300">/srv/nextcloud</span>).
+                    </p>
+                  </div>
+
+                  {pathMappings.length > 0 && (
+                    <div className="space-y-1.5">
+                      {pathMappings.map((rule, idx) => (
+                        <div
+                          key={`${rule.localPrefix}-${rule.remotePrefix}-${idx}`}
+                          className="flex flex-wrap items-center gap-2 rounded-lg bg-[#1d242e] border border-[#2a3441] px-2.5 py-1.5 text-xs"
+                        >
+                          <span className="font-mono text-sky-300 truncate max-w-[42%]" title={rule.localPrefix}>
+                            {rule.localPrefix}
+                          </span>
+                          <span className="text-slate-500">→</span>
+                          <span className="font-mono text-emerald-300 truncate flex-1" title={rule.remotePrefix}>
+                            {rule.remotePrefix}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPathMappings((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="text-slate-400 hover:text-rose-400 p-1"
+                            title="Mapping entfernen"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex-1 min-w-[180px] flex gap-1.5">
+                      <input
+                        type="text"
+                        value={newLocalPrefix}
+                        onChange={(e) => setNewLocalPrefix(e.target.value)}
+                        placeholder={platform === 'win32' ? 'C:\\Users\\login\\Nextcloud' : '/Users/name/Nextcloud'}
+                        className="flex-1 rounded-lg bg-[#1d242e] border border-[#2d3746] px-2.5 py-1.5 text-xs font-mono text-white focus:border-sky-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await api.pickFolder(newLocalPrefix || undefined)
+                          if (res.path) setNewLocalPrefix(res.path)
+                        }}
+                        className="rounded-lg bg-[#273140] hover:bg-[#313e50] border border-[#38465a] px-2 py-1.5 text-xs text-slate-200"
+                        title="Lokalen Ordner wählen"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+                      </button>
+                    </div>
+                    <span className="text-slate-500 text-xs">→</span>
+                    <input
+                      type="text"
+                      value={newRemotePrefix}
+                      onChange={(e) => setNewRemotePrefix(e.target.value)}
+                      placeholder="/srv/nextcloud"
+                      className="flex-1 min-w-[160px] rounded-lg bg-[#1d242e] border border-[#2d3746] px-2.5 py-1.5 text-xs font-mono text-white focus:border-sky-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const lp = newLocalPrefix.trim()
+                        const rp = newRemotePrefix.trim()
+                        if (!lp || !rp) return
+                        setPathMappings((prev) => [...prev, { localPrefix: lp, remotePrefix: rp }])
+                        setNewLocalPrefix('')
+                      }}
+                      className="flex items-center gap-1 rounded-lg bg-[#273140] hover:bg-[#313e50] border border-[#38465a] px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <Plus className="h-3.5 w-3.5 text-sky-400" />
+                      Hinzufügen
+                    </button>
+                  </div>
+                </div>
+
+                {remoteTestResult && (
+                  <div
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-1 ${
+                      remoteTestResult.ok
+                        ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-200'
+                        : 'bg-rose-500/15 border-rose-500/30 text-rose-200'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-medium">
+                      {remoteTestResult.ok ? (
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                      ) : (
+                        <XCircle className="h-4 w-4 text-rose-400 shrink-0" />
+                      )}
+                      {remoteTestResult.ok
+                        ? `T3 Server erreichbar (HTTP ${remoteTestResult.status ?? 200}, ${remoteTestResult.latencyMs} ms)`
+                        : `T3 Server nicht erreichbar: ${remoteTestResult.error || 'Verbindungsfehler'}`}
+                    </div>
+                    {typeof remoteTestResult.hubOk === 'boolean' && (
+                      <div className="pl-6 text-[11px]">
+                        KI-Hub Bridge:{' '}
+                        {remoteTestResult.hubOk
+                          ? 'Verbunden & authentifiziert ✓'
+                          : `Fehler: ${remoteTestResult.hubError || 'nicht erreichbar'}`}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#2a3441]">
+              {t3Mode === 'remote' && (
+                <button
+                  type="button"
+                  disabled={testingRemote || !t3RemoteUrl.trim()}
+                  onClick={async () => {
+                    setTestingRemote(true)
+                    setRemoteTestResult(null)
+                    try {
+                      const res = await api.testRemoteT3(
+                        t3RemoteUrl.trim(),
+                        t3RemoteHubUrl.trim() || undefined,
+                        t3RemoteHubToken.trim() || undefined
+                      )
+                      setRemoteTestResult(res)
+                    } catch (err) {
+                      setRemoteTestResult({
+                        ok: false,
+                        latencyMs: 0,
+                        error: err instanceof Error ? err.message : String(err)
+                      })
+                    } finally {
+                      setTestingRemote(false)
+                    }
+                  }}
+                  className="flex items-center gap-1.5 rounded-xl bg-[#273140] hover:bg-[#313e50] border border-[#38465a] px-3.5 py-2 text-xs font-medium text-slate-200 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${testingRemote ? 'animate-spin' : ''}`} />
+                  Verbindung testen
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={saving || (t3Mode === 'remote' && !t3RemoteUrl.trim())}
+                onClick={async () => {
+                  setSaving(true)
+                  try {
+                    await api.updateSettings({
+                      t3Mode,
+                      t3RemoteUrl: t3RemoteUrl.trim(),
+                      t3RemoteHubUrl: t3RemoteHubUrl.trim(),
+                      t3RemoteHubToken: t3RemoteHubToken.trim(),
+                      pathMappings
+                    })
+                    onRefresh()
+                    showNotice(
+                      t3Mode === 'remote'
+                        ? 'Zentraler Proxmox T3 Server gespeichert und verbunden.'
+                        : 'Auf lokalen T3 Code Server umgestellt.'
+                    )
+                  } finally {
+                    setSaving(false)
+                  }
+                }}
+                className="rounded-xl bg-sky-600 hover:bg-sky-500 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {t3Mode === 'remote'
+                  ? 'Remote-Konfiguration speichern & verbinden'
+                  : 'Lokal-Modus speichern'}
+              </button>
+            </div>
+          </div>
+
           <div className="rounded-2xl bg-[#1d242e] border border-[#2a3441] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
@@ -2209,9 +2532,14 @@ export const SettingsView: React.FC<Props> = ({
                 <div className="mt-1 font-mono text-sky-300 truncate">{t3Status.proxyUrl}</div>
               </div>
               <div className="rounded-xl bg-[#161b22] border border-[#2a3441] p-3">
-                <div className="text-slate-400">T3 Datenordner</div>
-                <div className="mt-1 font-mono text-slate-200 truncate" title={t3Status.baseDir}>
-                  {t3Status.baseDir}
+                <div className="text-slate-400">
+                  {settings.t3Mode === 'remote' ? 'Zentraler Ziel-Server' : 'T3 Datenordner'}
+                </div>
+                <div
+                  className="mt-1 font-mono text-slate-200 truncate"
+                  title={settings.t3Mode === 'remote' ? t3Status.serverUrl : t3Status.baseDir}
+                >
+                  {settings.t3Mode === 'remote' ? t3Status.serverUrl : t3Status.baseDir}
                 </div>
               </div>
             </div>

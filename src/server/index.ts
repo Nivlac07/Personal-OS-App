@@ -59,9 +59,11 @@ const rootDir = path.resolve(__dirname, '..', '..')
 const webDir = path.join(rootDir, 'dist', 'web')
 
 const APP_PORT = Number(process.env.LERNAPP_PORT || 4330)
-const APP_HOST = '127.0.0.1'
-const APP_ORIGIN = `http://${APP_HOST}:${APP_PORT}`
-const SESSION_TOKEN = crypto.randomBytes(24).toString('hex')
+const APP_HOST = (process.env.LERNAPP_HOST || '127.0.0.1').trim() || '127.0.0.1'
+const APP_ORIGIN = `http://${APP_HOST === '0.0.0.0' ? '127.0.0.1' : APP_HOST}:${APP_PORT}`
+const SESSION_TOKEN =
+  (process.env.LERNAPP_STATIC_TOKEN || '').trim() || crypto.randomBytes(24).toString('hex')
+const BRIDGE_ONLY = process.env.LERNAPP_BRIDGE_ONLY === '1'
 
 const store = new LernappStore()
 const initialSettings = store.getSettings()
@@ -83,7 +85,7 @@ const ollamaProxy = new OllamaOnDemandProxy({
 })
 const t3Proxy = new T3ReverseProxy({
   proxyPort: initialSettings.t3ProxyPort,
-  targetPort: initialSettings.t3ServerPort,
+  getTargetUrl: () => t3Manager.getEffectiveTargetUrl(),
   appOrigin: APP_ORIGIN,
   t3Manager,
   getHideSidebar: () => store.getSettings().hideT3SidebarInEmbed
@@ -267,6 +269,11 @@ const MIME_TYPES: Record<string, string> = {
 }
 
 function serveStatic(res: http.ServerResponse, urlPath: string): void {
+  if (BRIDGE_ONLY) {
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('KI-Hub Proxmox T3 Bridge läuft. API-Zugriff erfordert x-lernapp-token.')
+    return
+  }
   if (urlPath === '/' || urlPath === '/index.html') {
     const htmlPath = path.join(webDir, 'index.html')
     if (!fs.existsSync(htmlPath)) {
@@ -353,6 +360,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         }
       }
     }
+    const prevSettings = store.getSettings()
     const updated = store.updateSettings(body)
     internetGuard.updatePolicy(updated.internetPolicy)
     t3Manager.updateSettings(updated)
@@ -361,9 +369,26 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (updated.voice.gamingMode) {
       await ollamaProxy.stopOllama(true).catch(() => {})
     }
+    const t3ConnectionChanged =
+      prevSettings.t3Mode !== updated.t3Mode ||
+      prevSettings.t3RemoteUrl !== updated.t3RemoteUrl ||
+      prevSettings.t3RemoteHubUrl !== updated.t3RemoteHubUrl ||
+      prevSettings.t3RemoteHubToken !== updated.t3RemoteHubToken
+    if (t3ConnectionChanged) {
+      await t3Manager.restart().catch(() => {})
+      if (t3Manager.getStatus().ready) {
+        for (const mod of store.getModules()) {
+          if (mod.folderPath) {
+            const pid = await t3Manager.addProject(mod.folderPath, mod.name).catch(() => null)
+            if (pid && pid !== mod.t3ProjectId) store.updateModule(mod.id, { t3ProjectId: pid })
+          }
+        }
+        await refreshThreads(true).catch(() => {})
+      }
+    }
     syncSandbox(false)
     broadcastSse('workspace_changed', { reason: 'settings_updated' })
-    sendJson(res, 200, { settings: updated })
+    sendJson(res, 200, { settings: updated, t3Status: t3Manager.getStatus() })
     return
   }
 
@@ -530,6 +555,69 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   if (method === 'POST' && pathname === '/api/t3/mint-pair') {
     const token = await t3Manager.mintPairingToken()
     sendJson(res, 200, { token, t3Status: t3Manager.getStatus() })
+    return
+  }
+
+  // Remote / Central Proxmox T3 Code bridge & diagnostics
+  if (method === 'GET' && pathname === '/api/t3/bridge-ping') {
+    sendJson(res, 200, {
+      ok: true,
+      mode: t3Manager.isRemoteMode() ? 'remote' : 'local',
+      t3Ready: t3Manager.getStatus().ready,
+      serverUrl: t3Manager.getEffectiveTargetUrl()
+    })
+    return
+  }
+
+  if (method === 'POST' && pathname === '/api/t3/test-remote') {
+    const body = await readJsonBody<{ url?: string; hubUrl?: string; hubToken?: string }>(req)
+    const result = await t3Manager.testRemoteConnection(body.url, body.hubUrl, body.hubToken)
+    sendJson(res, 200, result)
+    return
+  }
+
+  if (method === 'POST' && pathname === '/api/t3/remote-project-add') {
+    const body = await readJsonBody<{ folderPath?: string; title?: string }>(req)
+    const folderPath = (body.folderPath || '').trim()
+    const title = (body.title || '').trim() || path.basename(folderPath || 'Projekt')
+    if (!folderPath) {
+      sendJson(res, 400, { error: 'folderPath fehlt.' })
+      return
+    }
+    const projectId = await t3Manager.addProject(folderPath, title)
+    sendJson(res, 200, { projectId })
+    return
+  }
+
+  if (method === 'POST' && pathname === '/api/t3/remote-project-remove') {
+    const body = await readJsonBody<{ projectIdOrPath?: string }>(req)
+    if (body.projectIdOrPath?.trim()) {
+      await t3Manager.removeProject(body.projectIdOrPath.trim())
+    }
+    sendJson(res, 200, { ok: true })
+    return
+  }
+
+  if (method === 'POST' && pathname === '/api/t3/remote-threads') {
+    const body = await readJsonBody<{ modules?: import('../shared/types.ts').LearningModule[] }>(req)
+    const mods = Array.isArray(body.modules) ? body.modules : []
+    const threads = await t3Manager.listThreadsForModules(mods)
+    sendJson(res, 200, { threads })
+    return
+  }
+
+  if (method === 'POST' && pathname === '/api/t3/remote-thread-start') {
+    const body = await readJsonBody<{
+      module?: import('../shared/types.ts').LearningModule
+      message?: string
+      title?: string
+    }>(req)
+    if (!body.module || !body.message?.trim()) {
+      sendJson(res, 400, { error: 'module und message erforderlich.' })
+      return
+    }
+    const result = await t3Manager.startThread(body.module, body.message.trim(), body.title)
+    sendJson(res, 200, result)
     return
   }
 

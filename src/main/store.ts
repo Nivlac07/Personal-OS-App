@@ -11,6 +11,7 @@ import type {
   InboxNote,
   LearningModule,
   ModuleFileNode,
+  PathMappingRule,
   PersonalOsConfig,
   PersonalRoutine,
   Reminder,
@@ -59,6 +60,11 @@ export interface PersistedData {
  * app whitelists, or local-vs-cloud voice engine preferences!
  */
 interface DeviceProfileOverlay {
+  t3Mode?: 'local' | 'remote'
+  t3RemoteUrl?: string
+  t3RemoteHubUrl?: string
+  t3RemoteHubToken?: string
+  pathMappings?: PathMappingRule[]
   t3CliPath?: string
   defaultStudyRoot?: string
   sandbox?: SandboxConfig
@@ -295,6 +301,11 @@ export function createDefaultSettings(storage: StoragePathsConfig): AppSettings 
 
   return {
     appTitle: 'KI-Hub',
+    t3Mode: 'local',
+    t3RemoteUrl: '',
+    t3RemoteHubUrl: '',
+    t3RemoteHubToken: '',
+    pathMappings: [],
     t3CliPath: getDefaultT3CliPath(),
     t3BaseDir: storage.t3BaseDir,
     t3ServerPort: 4331,
@@ -366,6 +377,11 @@ export class LernappStore {
 
   private writeDeviceProfile(settings: AppSettings): void {
     const overlay: DeviceProfileOverlay = {
+      t3Mode: settings.t3Mode,
+      t3RemoteUrl: settings.t3RemoteUrl,
+      t3RemoteHubUrl: settings.t3RemoteHubUrl,
+      t3RemoteHubToken: settings.t3RemoteHubToken,
+      pathMappings: settings.pathMappings,
       t3CliPath: settings.t3CliPath,
       defaultStudyRoot: settings.defaultStudyRoot,
       sandbox: settings.sandbox,
@@ -452,6 +468,24 @@ export class LernappStore {
       const mergedSettings: AppSettings = {
         ...defaults.settings,
         ...(parsed.settings || {}),
+        t3Mode: deviceOverlay?.t3Mode || parsed.settings?.t3Mode || 'local',
+        t3RemoteUrl:
+          deviceOverlay?.t3RemoteUrl !== undefined
+            ? deviceOverlay.t3RemoteUrl
+            : parsed.settings?.t3RemoteUrl || '',
+        t3RemoteHubUrl:
+          deviceOverlay?.t3RemoteHubUrl !== undefined
+            ? deviceOverlay.t3RemoteHubUrl
+            : parsed.settings?.t3RemoteHubUrl || '',
+        t3RemoteHubToken:
+          deviceOverlay?.t3RemoteHubToken !== undefined
+            ? deviceOverlay.t3RemoteHubToken
+            : parsed.settings?.t3RemoteHubToken || '',
+        pathMappings: Array.isArray(deviceOverlay?.pathMappings)
+          ? deviceOverlay.pathMappings
+          : Array.isArray(parsed.settings?.pathMappings)
+            ? parsed.settings.pathMappings
+            : [],
         t3BaseDir: this.storagePaths.t3BaseDir,
         t3CliPath: deviceOverlay?.t3CliPath || parsed.settings?.t3CliPath || defaults.settings.t3CliPath,
         defaultStudyRoot:

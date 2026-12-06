@@ -275,8 +275,18 @@ export interface StoragePathsConfig {
   ollamaConfigDir: string
 }
 
+export interface PathMappingRule {
+  localPrefix: string
+  remotePrefix: string
+}
+
 export interface AppSettings {
   appTitle: string
+  t3Mode: 'local' | 'remote'
+  t3RemoteUrl: string
+  t3RemoteHubUrl: string
+  t3RemoteHubToken: string
+  pathMappings: PathMappingRule[]
   t3CliPath: string
   t3BaseDir: string
   t3ServerPort: number

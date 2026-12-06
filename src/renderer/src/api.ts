@@ -172,6 +172,24 @@ export const api = {
     return request('/api/t3/mint-pair', { method: 'POST' })
   },
 
+  testRemoteT3(
+    url: string,
+    hubUrl?: string,
+    hubToken?: string
+  ): Promise<{
+    ok: boolean
+    status?: number
+    latencyMs: number
+    error?: string
+    hubOk?: boolean
+    hubError?: string
+  }> {
+    return request('/api/t3/test-remote', {
+      method: 'POST',
+      body: JSON.stringify({ url, hubUrl, hubToken })
+    })
+  },
+
   pickFolder(initialDir?: string): Promise<{ path: string | null }> {
     return request('/api/system/pick-folder', {
       method: 'POST',
